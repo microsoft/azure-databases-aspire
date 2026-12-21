@@ -38,6 +38,9 @@ jobs:
         with:
           global-json-file: global.json
 
+      - name: Set up the Aspire CLI bundle
+        uses: ./.github/actions/setup-aspire-cli
+
       - name: Nightly tests
         run: >-
           dotnet test tests/Aspire.Hosting.DocumentDB.Tests/Aspire.Hosting.DocumentDB.Tests.csproj
@@ -85,6 +88,9 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
+
+      - name: Set up the Aspire CLI bundle
+        uses: ./.github/actions/setup-aspire-cli
 
       - name: Restore
         run: dotnet restore azure-databases-aspire.sln
