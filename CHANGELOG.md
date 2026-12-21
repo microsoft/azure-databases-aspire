@@ -11,7 +11,8 @@ _No upstream DocumentDB versions detected since the last release. This block is 
 <!-- auto-generated:documentdb-versions-end -->
 
 ### Changed
-- The package now depends on `MongoDB.Driver` `3.9.0` (was `3.8.1`) and `Microsoft.Extensions.*` `10.0.15` (was `10.0.14`).
+- The package now depends on `Aspire.Hosting` `17.0.2` (was `13.6.5`). Apps that use it must move to Aspire 17, whose AppHosts need the [Aspire CLI](https://get.aspire.dev).
+- The package now depends on `MongoDB.Driver` `3.12.0` (was `3.8.1`) and `Microsoft.Extensions.*` `10.0.15` (was `10.0.14`).
 
 ## [1.2.0] - 2026-11-12
 

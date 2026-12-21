@@ -1,0 +1,15 @@
+name: Set up the Aspire CLI bundle
+description: >-
+  Extracts the dashboard and DCP once per job. Without it every AppHost project
+  runs the same setup during a parallel build and they collide on the CLI package.
+runs:
+  using: composite
+  steps:
+    - name: Extract the Aspire CLI bundle
+      shell: bash
+      run: |
+        version=$(sed -n 's/.*"Aspire.AppHost.Sdk": *"\([^"]*\)".*/\1/p' global.json)
+        [ -n "$version" ] || { echo "::error::No Aspire.AppHost.Sdk version in global.json"; exit 1; }
+        export ASPIRE_HOME="${RUNNER_TEMP}/aspire-home"
+        echo "ASPIRE_HOME=$ASPIRE_HOME" >> "$GITHUB_ENV"
+        dotnet dnx --yes "aspire.cli@${version}" -- setup --install-path "$ASPIRE_HOME"

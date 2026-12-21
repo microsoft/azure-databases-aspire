@@ -32,6 +32,9 @@ jobs:
         with:
           global-json-file: global.json
 
+      - name: Set up the Aspire CLI bundle
+        uses: ./.github/actions/setup-aspire-cli
+
       - name: Version smoke (every cell)
         run: dotnet test "$TEST_PROJECT" --filter "Category=VersionSmoke" --logger trx --results-directory TestResults
 
@@ -75,6 +78,9 @@ jobs:
         with:
           global-json-file: global.json
 
+      - name: Set up the Aspire CLI bundle
+        uses: ./.github/actions/setup-aspire-cli
+
       - name: Unit and integration tests
         run: >-
           dotnet test "$TEST_PROJECT" --filter "Category=Unit|Category=Integration"
@@ -111,6 +117,9 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
+
+      - name: Set up the Aspire CLI bundle
+        uses: ./.github/actions/setup-aspire-cli
 
       # A docker call anywhere in the run now fails instead of quietly using the other runtime.
       - name: Require rootless podman and hide docker
@@ -167,6 +176,10 @@ jobs:
         with:
           global-json-file: global.json
 
+      - name: Set up the Aspire CLI bundle
+        if: steps.manifest.outputs.published == 'true'
+        uses: ./.github/actions/setup-aspire-cli
+
       - name: Portability subset on arm64
         if: steps.manifest.outputs.published == 'true'
         run: dotnet test "$TEST_PROJECT" --filter "$PORTABILITY_FILTER" --logger trx --results-directory TestResults
@@ -196,6 +209,9 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
+
+      - name: Set up the Aspire CLI bundle
+        uses: ./.github/actions/setup-aspire-cli
 
       - name: Pack
         run: dotnet pack src/Aspire.Hosting.DocumentDB/Aspire.Hosting.DocumentDB.csproj -c Release -o ./artifacts
