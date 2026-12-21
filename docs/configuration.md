@@ -26,6 +26,21 @@ var server = builder.AddDocumentDB("documentdb", userName: user, password: pass)
 | `userName` | `IResourceBuilder<ParameterResource>?` | `null` | Custom username parameter. When `null`, defaults to `admin`. |
 | `password` | `IResourceBuilder<ParameterResource>?` | `null` | Custom password parameter. When `null`, a random password is generated. |
 
+`AddDocumentDB` passes the resolved credentials to the container as `USERNAME` and `PASSWORD`.
+The image validates the username at startup. From `0.116.0` the stock gateway reserves the
+prefixes `documentdb`, `citus`, `pg` and `internal_role`, ignoring case. Keep the name within
+63 UTF-8 bytes and avoid `public`, `none` and built-in role names such as `root`, `backup`,
+`read` and `readWrite`. The `1.2.0` server rejects built-in names during user creation. From `1.3.0`
+the image checks them before starting PostgreSQL. For a `1.0.0` volume that already has
+such a user, supply its current credentials and use [`WithoutUserCreation()`](#withoutusercreation).
+
+For a managed user, the `1.3.0` image requires a password on one line of UTF-8 text without
+control characters. **Password files are unsupported with `AddDocumentDB`.** It always supplies
+`PASSWORD`, which the image rejects alongside `PASSWORD_FILE` or `--password-file`. For recognized
+`1.3.0` and later images, the integration rejects a nonempty or deferred `PASSWORD_FILE` in
+`WithEnvironment(...)` and a `--password-file` option in `WithArgs(...)` before launch or
+publish. Use a secret `password` parameter so the image and connection strings agree.
+
 ## AddDatabase
 
 Adds a named database as a child resource of a DocumentDB server. Services reference the database resource to get a connection string that includes the database name.
@@ -107,7 +122,15 @@ declare that volume — recognised
 resources built from your own Dockerfile get no warning, because for them nothing is known to be
 created at `/data`.
 
-> **Pin your credentials when you persist data.** The container hashes the configured password into a PostgreSQL role the first time it initialises a data directory, and that role then lives in the volume. `AddDocumentDB` generates a random password when you do not supply one, so the *second* run presents a different password than the one stored in the volume and every connection fails with `MongoAuthenticationException: ... Command saslContinue failed: Invalid key`. The data is intact but unreachable. Pass explicit `userName`/`password` parameters whenever you use `WithDataVolume` or `WithDataBindMount`:
+> **Choose how to manage the password on a persisted volume.** From `1.3.0` the image applies
+> the password supplied by Aspire to the managed DocumentDB user on every boot. This includes
+> generated passwords. A change made through a client is reset at the next start. To rotate the
+> password, update the secret parameter and recreate the container with the new value.
+>
+> On `1.0.0` and `1.2.0` an existing user keeps its stored password. A changed parameter can
+> produce `Invalid key` on `1.2.0`. On `1.3.0` a client using the old password receives
+> `Authentication failed: either the user name doesn't exist, the password is invalid or the password expired.`
+> To keep a stable login across runs, supply explicit parameters.
 >
 > ```csharp
 > var userName = builder.AddParameter("documentdb-user");
@@ -117,7 +140,8 @@ created at `/data`.
 >                     .WithDataVolume();
 > ```
 >
-> To change the password later, delete the volume (losing its contents) or alter the role through the PostgreSQL endpoint — see [WithPostgresEndpoint](#withpostgresendpoint).
+> To manage an existing user's password yourself, call `WithoutUserCreation()` and keep the
+> secret parameter in sync with the stored password.
 
 ## WithDataBindMount
 
@@ -137,7 +161,7 @@ By default, this helper mounts data at `/data` inside the container — the cont
 
 > **A bind mount only carries a PostgreSQL data directory on a container runtime that applies ownership changes to the mounted host path immediately.** PostgreSQL refuses to start unless the data directory is already owned by the user starting the postmaster, and the container entrypoint establishes that by running `chown` on `DATA_PATH` milliseconds before starting it. Docker Desktop applies that `chown` asynchronously — measured on macOS with VirtioFS, and expected on its Windows and Linux hosts, which share the same file-sharing design — so the postmaster reads the previous owner and aborts with `FATAL: data directory "/data" has wrong ownership`. The first run hides this behind the seconds `initdb` spends between the two steps, so the container comes up once and then fails **every** restart, with the data intact on the host but unreadable. Nothing in the application model can order that runtime's `chown`. Use [`WithDataVolume`](#withdatavolume) there — a named volume lives inside the runtime's own filesystem and is unaffected. A bind mount on a native container engine is an ordinary mount and restarts normally. See [Bind-mounted data fails to restart on Docker Desktop](troubleshooting.md#bind-mounted-data-fails-to-restart-on-docker-desktop).
 
-> The credential caveat under [WithDataVolume](#withdatavolume) applies here too: supply explicit `userName`/`password` parameters, or the generated password will stop matching the role stored in the mounted directory on the next run.
+> The [password behavior on restart](#withdatavolume) also applies to bind mounts.
 
 ## Storage requirements
 
@@ -251,7 +275,7 @@ written against the model: `--mount`, `-v`, `--volume`, `--volumes-from` and `--
 storage with no annotation to read, `--read-only` makes the data directory unwritable without one
 either,
 `--env DATA_PATH=...` moves the data directory past the one checked path above, `--env`/`-e` can
-replace `USERNAME` or `PASSWORD` out from under the generated connection string, `--entrypoint`
+replace `USERNAME` or `PASSWORD` or introduce a conflicting `PASSWORD_FILE`, `--entrypoint`
 replaces the entry point, and a bare operand would be read as the image. All of those fail the
 resource, in every spelling the runtime accepts — `--option value`, `--option=value`, the attached
 short form `-eDATA_PATH=...`, short-option clusters, `--env-file`, and values contributed by
@@ -341,16 +365,19 @@ below `/data`.
 When `DATA_PATH` is set to an empty value, or is not set at all, the container default `/data`
 applies and is written into the environment as such.
 
+From `1.3.0` the bundled PostgreSQL server's `DATA_PATH` must contain no spaces, tabs, newlines,
+backslashes, `*`, `?` or `[`. This applies to the path **inside** the container, including
+`WithDataVolume(targetPath: ...)`. A bind mount's host directory can have spaces. Prefer
+`/data` on all versions because older launchers can misinterpret those characters.
+
 ### The entrypoint's `--data-path` argument is reserved
 
 The container entrypoint accepts `--data-path`, documented by the image as "Overrides DATA_PATH
 environment variable", and exports it while parsing arguments. Passing it from Aspire would move
 the data directory to a path the environment never names, past every rule below and past the mount
 that was supposed to back it, so the integration refuses it with an `InvalidOperationException`
-before the container is created. `-d` is refused with it: today's entrypoint answers `Unknown option
--d` and exits, and reserving the conventional short form keeps it from becoming a second channel
-later. Use `WithDataVolume()`, `WithDataBindMount(...)` or `WithEnvironment("DATA_PATH", ...)`
-instead.
+before the container is created. The integration also reserves `-d`. Use `WithDataVolume()`,
+`WithDataBindMount(...)` or `WithEnvironment("DATA_PATH", ...)`.
 
 A token whose value only arrives later — a parameter, or a `ReferenceExpression` — cannot be read
 without resolving it, and resolving it here would duplicate the evaluation Aspire is about to make
@@ -360,7 +387,8 @@ in the one position where it cannot be an option: directly after a literal optio
 value, which is the entrypoint's own `--option value` grammar. So `WithArgs("--log-level", level)`
 is fine, while `WithArgs(flag, "/pgdata")`, `WithArgs("--skip-init-data", flag)` (that option takes
 no value, so the next token is read as an option name) and `WithArgs("--log-level=debug", flag)`
-(the option already carries its value) are refused.
+(the joined form cannot consume the next token) are refused. From `1.3.0` the entrypoint itself
+requires a separate value and rejects a recognized flag in the value position.
 
 ### The data directory must be writable
 
@@ -464,29 +492,28 @@ Consequences:
 
 ### Initialization is one-shot per data directory (`0.116.0` and later)
 
-Sample data (`INIT_DATA`) and custom scripts mounted with `WithInitData(...)` run **once per data
-directory**, not once per container start. `0.116.0` introduced that guarantee and records it with
-markers under `<data-path>/.documentdb-local/`:
+From `0.116.0` the image tracks sample data (`INIT_DATA`) and custom scripts (`WithInitData`)
+with markers under `<data-path>/.documentdb-local/`. From `1.3.0` it also checks for existing
+collections before running custom scripts for the first time. If any exist, it skips the
+scripts and records that decision on the local volume. Use a migration to change existing data.
 
 | Marker | Meaning |
 |---|---|
 | `custom_data_attempted` | Custom initialization began. Written *before* the first user script runs. |
-| `custom_data_succeeded` | Custom initialization completed successfully. |
+| `custom_data_succeeded` | Custom initialization completed, or from `1.3.0` the image skipped a volume that already held collections. |
 | `sample_data_initialized` | Built-in sample data was loaded successfully. |
 
 Because the markers live inside the data directory, they survive restarts, `docker compose down &&
 up`, host reboots, and volume backups.
 
 - If initialization **succeeded**, later starts skip it and log that it was already initialized.
-- If initialization **failed part way**, the attempt marker is present without the success marker.
-  The container does *not* retry: it logs a warning that the previous attempt may have partially
-  applied, and continues. This is deliberate — re-running non-idempotent seed scripts against
-  half-seeded data caused restart loops.
-- Editing your scripts does not re-run them. To re-initialize, start against a **fresh or emptied**
-  data directory (a new volume name, or `docker volume rm` on the old one).
-- The very first attempt is different: if custom initialization fails on a fresh data directory, the
-  container exits non-zero, so the resource fails fast rather than serving an incompletely seeded
-  database.
+- If a custom script **fails part way**, the first container exits non-zero. Later starts warn
+  and skip the scripts because the attempt marker remains. The gateway can serve partial data.
+  From `1.3.0` the image health probe reports failure while the scripts remain mounted, even
+  when Aspire's authenticated `ping` succeeds.
+- Editing the scripts does not retry them. Use a fresh volume to run the corrected scripts.
+  To keep the existing volume, check its data and remove `WithInitData` when you no longer
+  need initialization.
 
 Without persistent storage, every run starts from an empty data directory, so initialization runs
 on every run.
@@ -506,16 +533,24 @@ Updating this package moves the default image forward, and a persisted data dire
 
 From `1.2.0` the image updates the DocumentDB extensions in an existing cluster itself, before the
 gateway starts, and logs `Updating the DocumentDB extensions on this data volume: ...`. A failed
-update is rolled back and stops the container, leaving the data directory as it was.
+update is rolled back and stops the container, leaving the data directory as it was. From
+`1.3.0` a restart can also complete missing extension setup after an interrupted first boot.
+This recovery does not replay partially applied custom scripts.
 
-**The update is one way.** Upstream ships no downgrade scripts, so once a `1.2.0` image has started
-on a data directory, `1.0.0` and older images still start on it, but some commands fail. To stay on
-`1.0.0`, pin it with
-`.WithDocumentDBVersion(DocumentDBVersion.V1_0_0)` before you update this package, or copy the
-volume before the first `1.2.0` start.
+**Keep the PostgreSQL major unchanged.** For example, move a `pg16-1.2.0` volume to
+`pg16-1.3.0` by keeping `WithPostgresVersion(DocumentDBPostgresVersion.Pg16)`. Selecting
+only `WithDocumentDBVersion` uses the default `Pg17`. From `1.3.0` the image explicitly
+refuses a cluster from a different major. To switch majors, dump using the original major
+and restore into a new volume.
 
-Older images never update the extensions: the catalog keeps the version that created the cluster,
-and commands that need newer catalog objects can fail, for example with `InternalError`
+**The update is one way.** Upstream ships no downgrade scripts. Copy the volume before the first
+`1.3.0` start if you might need to go back. To stay on `1.2.0`, pin
+`.WithDocumentDBVersion(DocumentDBVersion.V1_2_0)` before updating this package. For a volume
+still on `1.0.0`, use `DocumentDBVersion.V1_0_0`. Images through `1.0.0` can start on an updated
+directory even though some commands then fail.
+
+Images before `1.2.0` never update the extensions. The catalog keeps the version that created
+the cluster, and commands that need newer catalog objects can fail, for example with `InternalError`
 ([documentdb#773](https://github.com/documentdb/documentdb/issues/773)). If you pin one of them on
 data from an even older image, update the catalog yourself:
 
@@ -585,7 +620,10 @@ container's canonical `--skip-init-data` behavior so an earlier
 `INIT_DATA=true` setting cannot re-enable the built-in sample collections.
 
 > [!NOTE]
-> From `0.116.0` these scripts run **once per data directory** and are not retried after a failed attempt. On `0.114.0` and earlier they run on **every container start**, so with persisted storage they must be idempotent. See [Initialization is one-shot per data directory](#initialization-is-one-shot-per-data-directory-01160-and-later).
+> From `0.116.0` custom scripts run at most once per data directory. From `1.3.0` the image
+> skips them on volumes that already hold collections. On `0.114.0` and earlier they run on
+> every start, so use idempotent scripts with persisted storage.
+> See [Initialization is one-shot per data directory](#initialization-is-one-shot-per-data-directory-01160-and-later).
 
 ## WithoutSampleData
 
@@ -619,7 +657,7 @@ This sets `DISABLE_EXTENDED_RUM=true` on the container. It only takes effect fro
 From `1.0.0` the `documentdb-local` image sends usage telemetry by default: its version, platform
 and CPU architecture at startup and then hourly, to an analytics provider. The receiving service
 also observes the deployment's network address, so the upstream
-[privacy statement](https://github.com/documentdb/documentdb/blob/v1.2-0/documentdb-local/PRIVACY.md) says not to assume
+[privacy statement](https://github.com/documentdb/documentdb/blob/v1.3-0/documentdb-local/PRIVACY.md) says not to assume
 it is anonymous. This package leaves the image default as it is. To turn it off:
 
 ```csharp
@@ -639,7 +677,8 @@ This is separate from the gateway metrics configured by
 ## WithoutUserCreation
 
 Disables the automatic user creation performed by the DocumentDB Local
-container on startup.
+container on startup. From `1.3.0` this also keeps the image from resetting the password on
+an existing volume. Supply the user's current credentials to `AddDocumentDB`.
 
 For curated images 0.112.0 and older, built-in sample initialization is enabled
 by default. On a fresh container, `WithoutUserCreation()` must be paired with
@@ -688,25 +727,21 @@ The certificate and key are bind-mounted at distinct container paths (`/document
 
 ## WithTelemetry (obsolete)
 
-> **Deprecated since this release.** The `ENABLE_TELEMETRY` environment variable is no longer
-> consumed by the DocumentDB gateway in container image v0.112-0 or later. This method continues
-> to set the variable for binary compatibility but has no observable effect on the running
-> container on those images. Calling it produces compiler diagnostic `ASPIREDOCDB0001`. Use
-> [`WithOpenTelemetryMetrics`](#withopentelemetrymetrics) to configure OTLP metrics export
-> instead. The method may be removed in a future release.
+> **Obsolete** (`ASPIREDOCDB0001`). Use [`WithOpenTelemetryMetrics`](#withopentelemetrymetrics)
+> to configure gateway OTLP metrics. Use [`WithoutUsageTelemetry`](#withoutusagetelemetry) to
+> turn off the image's separate usage reporting.
 
-Sets the `ENABLE_TELEMETRY` environment variable. Retained for binary compatibility only.
+This method sets `ENABLE_TELEMETRY`. It has no effect on gateway metrics from `0.112.0` through
+`1.2.0`. From `1.3.0`, `WithTelemetry()` or `--enable-telemetry true` causes the Local entrypoint
+to set `OTEL_METRICS_ENABLED=true` unless that variable already has a value. Passing `false`
+leaves any existing `OTEL_METRICS_ENABLED` setting in effect. With no endpoint configured,
+enabled metrics go to `http://localhost:4317` inside the DocumentDB container.
 
-```csharp
-// Disable telemetry (no-op against gateway v0.112-0+; retained for binary compatibility).
-var server = builder.AddDocumentDB("documentdb")
-                    .WithTelemetry(enabled: false);
-```
+To disable gateway metrics explicitly, use `.WithOpenTelemetryMetrics(enabled: false)`.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | `bool` | `true` | Value written to `ENABLE_TELEMETRY`. Not consumed by the gateway in v0.112-0 or later. |
-
+| `enabled` | `bool` | `true` | Value written to `ENABLE_TELEMETRY`. |
 
 ## WithOpenTelemetryMetrics
 
@@ -732,10 +767,9 @@ var server = builder.AddDocumentDB("documentdb")
 | `serviceName` | `string?` | `null` | Logical service name attached to the metrics. When provided, sets `OTEL_SERVICE_NAME`. Must be non-empty when provided. For official `0.116.0`-or-later images, omitting it preserves the image default of `documentdb_gateway`. |
 | `serviceVersion` | `string?` | `null` | Logical service version attached to the metrics. When provided, sets `OTEL_SERVICE_VERSION`. Must be non-empty when provided. |
 
-When `endpoint` is omitted, the gateway falls back to the standard OTLP/gRPC default
-(`http://localhost:4317`). In typical Aspire container scenarios that fallback is unreachable,
-so an explicit endpoint pointing to your collector (for example, the Aspire dashboard or an
-OpenTelemetry Collector container) is recommended.
+When `endpoint` is omitted, any existing `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` still wins.
+Next the gateway checks `OTEL_EXPORTER_OTLP_ENDPOINT`, then defaults to
+`http://localhost:4317` inside the container. Use a reachable OTLP/gRPC collector.
 
 Merge semantics across multiple calls on the same builder:
 
@@ -745,19 +779,34 @@ Merge semantics across multiple calls on the same builder:
 - All other parameters are nullable; later calls override only the environment variables they
   explicitly set, and values from earlier calls are preserved for parameters left at `null`.
 
-`WithOpenTelemetryMetrics` and the obsolete `WithTelemetry` set disjoint environment variables
-and do not interact.
+`WithOpenTelemetryMetrics` sets `OTEL_METRICS_ENABLED` explicitly, so its value takes precedence
+over the obsolete `WithTelemetry` setting in either call order.
 
 ### Gateway configuration compatibility from `0.116.0`
 
 Starting with DocumentDB `0.116.0`, the gateway resolves telemetry settings as
-*JSON > environment variable > default*, reading them from `SetupConfiguration.json`. The file
-shipped in the image pins `TelemetryOptions.Metrics.Enabled` to `false` and
-`TelemetryOptions.ServiceName` to `documentdb_gateway`, so setting the environment alone can no
-longer decide whether metrics run.
+*JSON > environment variable > default*. Through `1.2.0`, the shipped `SetupConfiguration.json`
+pins metrics and tracing off. From `1.3.0` it omits `TelemetryOptions.Metrics` and
+`TelemetryOptions.Tracing`, so `OTEL_*` variables can configure both signals directly. Both
+remain off by default. The file still sets `TelemetryOptions.ServiceName` to `documentdb_gateway`.
+
+`AddDocumentDB` does not call `WithOtlpExporter()`. If Aspire supplies an OTLP endpoint to
+the container, the endpoint alone enables neither signal. With the stock `1.3.0` configuration,
+`OTEL_METRICS_ENABLED=true` enables metrics and `OTEL_TRACES_ENABLED=true` enables tracing.
+Metrics use `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and traces use `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
+Each falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`, then `http://localhost:4317` inside the
+container. Disabling metrics with `WithOpenTelemetryMetrics(enabled: false)` leaves tracing
+and usage reporting unchanged.
+
+Look for `gateway.starts` at startup and, from `1.2.0`, `docdb.gateway.operations` after
+traffic. From `1.3.0` the `docdb.gateway.operation.duration` histogram uses explicit buckets
+in seconds. The gauges `docdb.backend.connection_pool.usage`, `docdb.backend.connection_pool.limit`
+and `docdb.backend.connection_pool.wait.active` show pool usage, capacity and pending requests.
+`docdb.backend.connection_pool.timeout.count` counts acquisition timeouts.
+`docdb.backend.connection.create.count` counts creation attempts, with `error.type` on failures.
 
 Whenever this method is called against an official `documentdb-local` image of `0.116.0` or later,
-it therefore wraps the container entrypoint. The wrapper reads the configuration file the
+it wraps the container entrypoint. The wrapper reads the configuration file the
 container would otherwise have used, removes the keys the environment has to win over, points
 `CONFIG_DIR` at the sanitized copy, and execs the image's own entrypoint.
 
@@ -786,26 +835,17 @@ startup fails with a diagnostic instead of writing into the data directory.
 | `TelemetryOptions.ServiceVersion` | only when `serviceVersion` was supplied |
 | `TelemetryOptions.Tracing` (and everything else) | never |
 
-The `TelemetryOptions.Metrics` object is removed whole — not key by key — because this method owns
-the metrics signal end to end. Any surviving key would re-pin that setting ahead of the environment
-precedence documented above: the shipped `OtlpEndpoint: http://localhost:4317` would beat both
-`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and `OTEL_EXPORTER_OTLP_ENDPOINT` and export metrics into the
-DocumentDB container itself, and enumerating today's keys individually would silently leave any
-field a future gateway release adds authoritative over the environment. Removing the object costs
-nothing on the stock image: the values it ships are byte-identical to the gateway's own compiled-in
-defaults.
+The wrapper removes the whole `TelemetryOptions.Metrics` object when present, including in a
+custom configuration. Any remaining key would override the environment. For example, the
+`OtlpEndpoint` value of `http://localhost:4317` shipped through `1.2.0` would override both
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and `OTEL_EXPORTER_OTLP_ENDPOINT` and send metrics to the
+DocumentDB container itself.
 
-The identity keys are treated differently because the gateway shares one OpenTelemetry `Resource`
-across signals and the shipped `ServiceName` is *not* the gateway's compiled-in default, so
-removing it would silently rename traces too. Everything the caller did not override survives, so
-a configuration file you point `CONFIG_DIR` at keeps its other values and the stock image keeps
-its shipped identity and its disabled tracing. No default identity is injected on your behalf.
-
-> **Explicit identity is cross-signal.** The gateway builds one OpenTelemetry `Resource` for all
-> signals, so supplying `serviceName` or `serviceVersion` removes the shared JSON identity and
-> changes the identity of exported traces too, not only metrics. Omit them to keep the identity
-> the configuration file specifies. Setting `OTEL_SERVICE_NAME` through `WithEnvironment(...)` is
-> *not* an override: the JSON key is left in place and continues to win inside the gateway.
+> **Metrics and traces share the same service identity.** The gateway builds one OpenTelemetry
+> `Resource` for both signals. Supplying `serviceName` or `serviceVersion` removes the
+> corresponding JSON key and changes the value for both. Otherwise the wrapper preserves
+> the configured identity. For example, the stock `TelemetryOptions.ServiceName` still takes
+> precedence over `OTEL_SERVICE_NAME` supplied by Aspire or `WithEnvironment(...)`.
 
 **`enabled: false` is wrapped too.** A configuration file can switch metrics on from JSON, which
 would beat `OTEL_METRICS_ENABLED=false`. Disabling metrics therefore installs the same wrapper and
@@ -1038,12 +1078,13 @@ var server = builder.AddDocumentDB("documentdb")
 |---|---|---|---|
 | `version` | `DocumentDBVersion` | (required) | One of the supported versions enumerated by `DocumentDBVersion`. |
 
-Pinning `V1_0_0` also keeps a persisted data directory on `1.0.0`: the first `1.2.0` start updates
-it one way. See [Moving persisted data to a newer image](#moving-persisted-data-to-a-newer-image).
+Pin `V1_2_0` or `V1_0_0` to keep an existing volume on that version before the first `1.3.0`
+start. See [Moving persisted data to a newer image](#moving-persisted-data-to-a-newer-image).
 
 ## WithPostgresVersion
 
-Selects the PostgreSQL backend variant of the `documentdb-local` container image.
+Selects the PostgreSQL backend variant of the `documentdb-local` container image. Keep the
+major that created a persisted cluster, or [migrate to a new volume](#moving-persisted-data-to-a-newer-image).
 
 ```csharp
 var server = builder.AddDocumentDB("documentdb")
@@ -1163,7 +1204,7 @@ The supplied `userName`/`password` (default `admin` + auto-generated) are usable
 
 ## Supported versions
 
-The `DocumentDBVersion` enum is the **curated, append-only** list of versions known to this build of the package. New entries are added by the `check-documentdb-version` GitHub Actions workflow only when the version is published as a non-prerelease GitHub Release on [`documentdb/documentdb`](https://github.com/documentdb/documentdb/releases) AND the `pg15-X.Y.Z`, `pg16-X.Y.Z`, `pg17-X.Y.Z`, and `pg18-X.Y.Z` container tags all exist on GHCR. Existing entries are never renamed, removed, or renumbered.
+The `DocumentDBVersion` enum is the **curated, append-only** list of versions known to this build of the package. The `check-documentdb-version` GitHub Actions workflow proposes new entries only when the version is published as a non-prerelease GitHub Release on [`documentdb/documentdb`](https://github.com/documentdb/documentdb/releases) and the `pg15-X.Y.Z`, `pg16-X.Y.Z`, `pg17-X.Y.Z`, and `pg18-X.Y.Z` container tags all exist on GHCR. Existing entries are never renamed, removed, or renumbered.
 
 The package pulls these images by tag, and GHCR tags are mutable: the digests recorded when a version is adopted (`eng/documentdb-image-digests.json`) are checked in this repository's CI, not at your pull — pin with `WithImageSHA256(...)` if you need immutable bytes.
 
@@ -1173,7 +1214,7 @@ You can enumerate the full list at runtime via `DocumentDBVersions.All`, and rea
 
 | Symbol | Notes |
 |---|---|
-| `enum DocumentDBVersion` | Curated members like `V0_117_0`, `V1_0_0`, `V1_2_0`. Stable forever once shipped. |
+| `enum DocumentDBVersion` | Curated members like `V0_117_0`, `V1_0_0`, `V1_2_0`, `V1_3_0`. Stable forever once shipped. |
 | `enum DocumentDBPostgresVersion` | `Pg15`, `Pg16`, `Pg17`, `Pg18`. Default `Pg17`. `Pg18` requires DocumentDB `0.114.0` or newer — enforced against the image that will actually run, at startup and again at container creation and manifest serialization, so an unpublished combination fails with an actionable message. |
 | `DocumentDBVersions.All` | All known version strings, ascending semver. |
 | `DocumentDBVersions.Latest` | The newest version known to *this build* of the package. |
@@ -1184,7 +1225,7 @@ Aspire's framework `WithImageTag` is the free-form escape hatch. Use it to pin t
 
 ```csharp
 var server = builder.AddDocumentDB("documentdb")
-                    .WithImageTag("pg17-1.3.0");
+                    .WithImageTag("pg17-1.4.0"); // Example for a future release.
 ```
 
 ### Precedence (last-call-wins)
@@ -1194,13 +1235,13 @@ var server = builder.AddDocumentDB("documentdb")
 ```csharp
 // Final tag is "pg17-1.0.0" -- the typed call wins because it came last.
 builder.AddDocumentDB("documentdb")
-       .WithImageTag("pg15-1.2.0")
+       .WithImageTag("pg15-1.3.0")
        .WithDocumentDBVersion(DocumentDBVersion.V1_0_0);
 
-// Final tag is "pg17-1.2.0" -- the free-form call wins because it came last.
+// Final tag is "pg17-1.3.0" -- the free-form call wins because it came last.
 builder.AddDocumentDB("documentdb")
        .WithDocumentDBVersion(DocumentDBVersion.V1_0_0)
-       .WithImageTag("pg17-1.2.0");
+       .WithImageTag("pg17-1.3.0");
 ```
 
 ### How the image is recognised
@@ -1323,6 +1364,10 @@ mongodb://<username>:<password>@<host>:<port>[/<database>]?authSource=admin&auth
 | `tls` | `true` | Controlled by `UseTls()` |
 | `tlsInsecure` | `true` | Controlled by `AllowInsecureTls()` |
 
+The generated URI leaves write concern to the driver. From `1.3.0`, adding `w=2` to the URI
+causes writes to fail with `BadValue`. Use `w=1` or `w=majority` for acknowledged writes.
+See [write concern errors](troubleshooting.md#a-write-fails-with-badvalue-or-failedtoparse).
+
 ### Credential encoding
 
 The user name and password are percent-encoded before they are placed in the URI, so characters such
@@ -1363,7 +1408,7 @@ guarantee every publisher matches the RFC 3986 escaping described above.
 | Setting | Default Value |
 |---|---|
 | Container image | `ghcr.io/documentdb/documentdb/documentdb-local` |
-| Image tag | `pg17-{DocumentDBVersions.Latest}` (currently `pg17-1.2.0`) |
+| Image tag | `pg17-{DocumentDBVersions.Latest}` (currently `pg17-1.3.0`) |
 | Image pull policy | `Always` for the official image; see [Supported versions](#supported-versions) |
 | DocumentDB version | `DocumentDBVersions.Latest` (the newest version known to this build) |
 | PostgreSQL backend | `DocumentDBPostgresVersion.Pg17` |
@@ -1375,7 +1420,8 @@ guarantee every publisher matches the RFC 3986 escaping described above.
 | Insecure TLS | Enabled (allows self-signed certificates) |
 | Container default data path | `/data` (declared as an image `VOLUME` from `0.116.0`) |
 | Persistence helper default path | `/data` |
-| Data directory access | Writable, empty or an existing cluster; from `0.116.0` also initialized once and exclusive to one running container |
+| Data directory access | Writable, empty or an existing cluster of the same PostgreSQL major. From `0.116.0` only one running container may use it. See [initialization rules](#initialization-is-one-shot-per-data-directory-01160-and-later). |
+| Gateway metrics and traces | Off by default. From `1.3.0` the stock gateway honors `OTEL_METRICS_ENABLED` and `OTEL_TRACES_ENABLED`. |
 | Usage telemetry | On from `1.0.0`, sent by the image; see [`WithoutUsageTelemetry`](#withoutusagetelemetry) |
 | Auth mechanism | `SCRAM-SHA-256` |
 | Auth database | `admin` |
@@ -1386,8 +1432,8 @@ The extension passes these environment variables to the DocumentDB container:
 
 | Variable | Value | Purpose |
 |---|---|---|
-| `USERNAME` | The configured username | Container creates this user on startup |
-| `PASSWORD` | The configured password | Password for the created user. From `1.2.0` the image refuses to start without one, unless `WithoutUserCreation()` is set |
+| `USERNAME` | The configured username | The image manages this user unless `WithoutUserCreation()` is set. See [username restrictions](#adddocumentdb) |
+| `PASSWORD` | The configured password | Required for user creation from `1.2.0`. From `1.3.0` the image reapplies it to the managed user on each start |
 | `DATA_PATH` | Path inside the container for the mounted data directory | Set by `WithDataVolume` and `WithDataBindMount`; can also be set directly with `WithEnvironment("DATA_PATH", ...)`, in which case the last caller wins and the storage guards follow it. The integration rewrites the value to its canonical form before the container receives it. When nothing sets it — or it is set empty — the container uses its default `/data`, which is an anonymous volume from `0.116.0` and a container-layer directory before that |
 | `INIT_DATA` | `false` | Set by `WithInitData(...)` and `WithoutSampleData()` |
 | `DOCUMENTDB_LOG_LEVEL` | `quiet`, `error`, `warn`, `info`, `debug`, or `trace` | Gateway tracing filter set by `WithLogLevel(...)` and consumed in DocumentDB `0.114.0`+ |
@@ -1396,14 +1442,14 @@ The extension passes these environment variables to the DocumentDB container:
 | `SKIP_INIT_DATA` | `true` | Set by `WithInitData(...)` and `WithoutSampleData()` |
 | `CERT_PATH` | Container path of the mounted certificate file | Set by `WithTlsCertificate(...)` |
 | `KEY_FILE` | Container path of the mounted key file | Set by `WithTlsCertificate(...)` |
-| `ENABLE_TELEMETRY` | `true` or `false` | Set by `WithTelemetry(...)` — **deprecated**, no longer consumed by the gateway in v0.112-0+ |
+| `ENABLE_TELEMETRY` | `true` or `false` | Set by the obsolete `WithTelemetry(...)`. From `1.3.0`, `true` enables gateway metrics unless `OTEL_METRICS_ENABLED` already has a value |
 | `OTEL_METRICS_ENABLED` | `true` or `false` | Set by `WithOpenTelemetryMetrics(...)` |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | OTLP/gRPC collector endpoint | Set by `WithOpenTelemetryMetrics(endpoint: ...)` |
 | `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds (integer) | Set by `WithOpenTelemetryMetrics(exportInterval: ...)` |
 | `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` | Milliseconds (integer) | Set by `WithOpenTelemetryMetrics(timeout: ...)` |
 | `OTEL_SERVICE_NAME` | Service name string | Set by `WithOpenTelemetryMetrics(serviceName: ...)` |
 | `OTEL_SERVICE_VERSION` | Service version string | Set by `WithOpenTelemetryMetrics(serviceVersion: ...)` |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/gRPC endpoint | Read by gateway as fallback when `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is unset; not set by the typed API |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/gRPC endpoint | Fallback for enabled signals with no signal-specific endpoint. The endpoint alone does not enable export |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | Milliseconds (integer) | Read by gateway as fallback when `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` is unset; not set by the typed API |
 | `OWNER` | The configured owner string | Set by `WithOwner(...)` |
 | `DISABLE_EXTENDED_RUM` | `true` | Set by `WithoutExtendedRum()`; no effect from `0.116.0` |

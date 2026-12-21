@@ -635,6 +635,7 @@ class ParseKnownVersionsTests(ScriptTestCase):
         known = script.parse_known_versions(REAL_VERSIONS_FILE)
 
         self.assertIn(_semver("0.114.0"), known)
+        self.assertEqual(12, known[_semver("1.3.0")])
         # Values ascend with the version and are never reused, so a removed member leaves a gap.
         values = [known[version] for version in sorted(known)]
         self.assertEqual(values, sorted(set(values)))

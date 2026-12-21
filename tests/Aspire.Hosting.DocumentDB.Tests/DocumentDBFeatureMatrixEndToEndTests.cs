@@ -36,13 +36,15 @@ namespace Aspire.Hosting.DocumentDB.Tests;
 [Collection(DocumentDBFeatureMatrixAppHostCollection.Name)]
 public class DocumentDBFeatureMatrixEndToEndTests
 {
-    private const string ReleasedVersion = DocumentDBVersions.V1_2_0;
+    private const string ReleasedVersion = DocumentDBVersions.V1_3_0;
+    private const string AuthenticationFailureMessage =
+        "Authentication failed: either the user name doesn't exist, the password is invalid or the password expired.";
     private const string QuietWindowControlMarker = "[ASPIRE-TEST] quiet-window-control";
     private static readonly Regex GatewayDebugInsertRegex = new(
         @"DEBUG[^\r\n]*documentdb_api\.insert",
         RegexOptions.CultureInvariant);
     private static readonly Regex GatewaySeverityLineRegex = new(
-        @"(?m)^(?:\[GATEWAY-FILE\]\s+)?\d{4}-\d{2}-\d{2}T[^\r\n]*\s(?:INFO|WARN|ERROR|DEBUG)\s",
+        @"(?m)^(?:\[GATEWAY(?:-FILE)?\]\s+)?\d{4}-\d{2}-\d{2}T[^\r\n]*\s(?:INFO|WARN|ERROR|DEBUG)\s",
         RegexOptions.CultureInvariant);
 
     /// <summary>
@@ -139,6 +141,15 @@ public class DocumentDBFeatureMatrixEndToEndTests
                     new BsonDocument { ["_id"] = "survivor", ["run"] = 1 },
                     cancellationToken: cts.Token);
 
+                // The 1.3.0 image must restore the configured password on the next boot.
+                // Prove the client-side change took effect before replacing the container.
+                const string changedPassword = "ChangedByClient123";
+                await database.Client.GetDatabase("admin").RunCommandAsync<BsonDocument>(
+                    new BsonDocument { ["updateUser"] = AppHost.CustomUserName, ["pwd"] = changedPassword },
+                    cancellationToken: cts.Token);
+                var changedLogin = new MongoUrlBuilder(connectionString) { Password = changedPassword };
+                await PingOnceAsync(changedLogin.ToString(), "appdb", cts.Token);
+
                 await app.StopAsync(cts.Token);
             }
 
@@ -157,6 +168,63 @@ public class DocumentDBFeatureMatrixEndToEndTests
 
                 await app.StopAsync(cts.Token);
             }
+        }
+        finally
+        {
+            await RemoveVolumeAsync(volumeName);
+        }
+    }
+
+    [Theory]
+    [Trait("Shard", "3")]
+    [InlineData(DocumentDBVersions.V1_2_0, DocumentDBVersions.V1_2_0, false)]
+    [InlineData(DocumentDBVersions.V1_2_0, ReleasedVersion, true)]
+    [InlineData(ReleasedVersion, ReleasedVersion, true)]
+    public async Task DataVolumePasswordAfterChangingTheAppHostParameter(
+        string firstVersion, string restartVersion, bool usesNewPassword)
+    {
+        RequireDocker();
+
+        using var cts = CreateEndToEndTimeoutSource();
+        var volumeName = $"aspire-documentdb-password-{Guid.NewGuid():N}";
+        using var scenario = new EnvironmentScope(
+            (AppHost.ScenarioEnvironmentVariable, AppHost.DataVolumeScenario),
+            (AppHost.VolumeNameEnvironmentVariable, volumeName));
+
+        try
+        {
+            using (var firstImage = new EnvironmentScope((AppHost.ImageTagEnvironmentVariable, $"pg17-{firstVersion}")))
+            {
+                await using var first = await BuildAndStartAsync(cts.Token);
+                var original = await first.GetConnectionStringAsync("appdb", cts.Token);
+                Assert.Equal(AppHost.CustomPassword, new MongoUrl(original!).Password);
+                var database = await ConnectAsync(original!, "appdb", cts.Token);
+                await database.GetCollection<BsonDocument>("beforeRestart").InsertOneAsync(
+                    new BsonDocument("_id", "marker"), cancellationToken: cts.Token);
+                await first.StopAsync(cts.Token);
+            }
+
+            const string newPassword = "ChangedByAppHost456";
+            using var restartImage = new EnvironmentScope((AppHost.ImageTagEnvironmentVariable, $"pg17-{restartVersion}"));
+            var appHost = await DistributedApplicationTestingBuilder.CreateAsync<AppHost>(cts.Token);
+            appHost.Configuration["Parameters:docdbpass"] = newPassword;
+            await using var restarted = await appHost.BuildAsync(cts.Token);
+            await restarted.StartAsync(cts.Token);
+
+            // Both logins must target the replacement container. Its generated connection
+            // string uses the new parameter even when the 1.2.0 role keeps its old password.
+            var newLogin = await restarted.GetConnectionStringAsync("appdb", cts.Token);
+            Assert.Equal(newPassword, new MongoUrl(newLogin!).Password);
+            var oldLogin = new MongoUrlBuilder(newLogin) { Password = AppHost.CustomPassword }.ToString();
+            var connected = await ConnectAsync(usesNewPassword ? newLogin! : oldLogin, "appdb", cts.Token);
+            await connected.GetCollection<BsonDocument>("beforeRestart")
+                .Find(new BsonDocument("_id", "marker")).SingleAsync(cts.Token);
+
+            var failure = await Assert.ThrowsAsync<MongoAuthenticationException>(
+                () => PingOnceAsync(usesNewPassword ? oldLogin : newLogin!, "appdb", cts.Token));
+            Assert.Contains(usesNewPassword ? AuthenticationFailureMessage : "Invalid key",
+                failure.GetBaseException().Message, StringComparison.Ordinal);
+            await restarted.StopAsync(cts.Token);
         }
         finally
         {
@@ -340,11 +408,12 @@ public class DocumentDBFeatureMatrixEndToEndTests
 
     [Theory]
     [Trait("Shard", "2")]
-    // 0.116.0 and 1.0.0 compressed large values with lz4, which 0.114.0 and 0.117.0 did not default to.
+    // 0.116.0, 1.0.0 and 1.2.0 defaulted to lz4 for large values.
     [InlineData("0.114.0", "pglz")]
     [InlineData("0.116.0", "lz4")]
     [InlineData("0.117.0", "pglz")]
     [InlineData("1.0.0", "lz4")]
+    [InlineData("1.2.0", "lz4")]
     public async Task PersistedPg17DataUpgradesToTheReleasedVersion(string sourceVersion, string sourceCompression)
     {
         RequireDocker();
@@ -486,9 +555,11 @@ public class DocumentDBFeatureMatrixEndToEndTests
         return output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? string.Empty;
     }
 
-    [Fact]
+    [Theory]
     [Trait("Shard", "2")]
-    public async Task CustomInitializationRunsOnlyOnceForAPersistedReleasedVolume()
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CustomInitializationSkipsAPopulatedReleasedVolume(bool seedOnFirstStart)
     {
         RequireDocker();
 
@@ -506,7 +577,7 @@ public class DocumentDBFeatureMatrixEndToEndTests
                 """, cts.Token);
 
             using (var scenario = new EnvironmentScope(
-                       (AppHost.ScenarioEnvironmentVariable, AppHost.InitDataVolumeScenario),
+                       (AppHost.ScenarioEnvironmentVariable, seedOnFirstStart ? AppHost.InitDataVolumeScenario : AppHost.DataVolumeScenario),
                        (AppHost.VolumeNameEnvironmentVariable, volumeName),
                        (AppHost.InitDataPathEnvironmentVariable, initDataPath),
                        (AppHost.ImageTagEnvironmentVariable, ReleasedTag(17))))
@@ -514,7 +585,16 @@ public class DocumentDBFeatureMatrixEndToEndTests
                 await using var app = await BuildAndStartAsync(cts.Token);
                 var connectionString = await app.GetConnectionStringAsync("appdb", cts.Token);
                 var database = await ConnectAsync(connectionString!, "appdb", cts.Token);
-                await WaitForDocumentAsync(database, "seed", "first-run", cts.Token);
+                if (seedOnFirstStart)
+                {
+                    await WaitForDocumentAsync(database, "seed", "first-run", cts.Token);
+                }
+                else
+                {
+                    // A populated volume can predate the scripts and have no initialization marker.
+                    await database.GetCollection<BsonDocument>("seed").InsertOneAsync(
+                        new BsonDocument { ["_id"] = "first-run" }, cancellationToken: cts.Token);
+                }
 
                 var appModel = app.Services.GetRequiredService<DistributedApplicationModel>();
                 var server = Assert.Single(Snapshot<DocumentDBServerResource>(appModel.Resources));
@@ -523,7 +603,11 @@ public class DocumentDBFeatureMatrixEndToEndTests
                     containerId,
                     "=== DocumentDB is ready ===",
                     cts.Token);
-                Assert.Contains("Custom data initialization completed.", logs, StringComparison.Ordinal);
+                if (seedOnFirstStart)
+                {
+                    Assert.Contains("Custom data initialization completed.", logs, StringComparison.Ordinal);
+                }
+
                 Assert.Contains("=== DocumentDB is ready ===", logs, StringComparison.Ordinal);
 
                 await app.StopAsync(cts.Token);
@@ -546,17 +630,12 @@ public class DocumentDBFeatureMatrixEndToEndTests
                 var containerId = await GetContainerIdAsync(app, server.Name, cts.Token);
                 var logs = await WaitForContainerLogAsync(
                     containerId,
-                    "Custom data already initialized",
-                    cts.Token);
-                Assert.Contains(
-                    "Custom data already initialized",
-                    logs,
-                    StringComparison.Ordinal);
-                logs = await WaitForContainerLogAsync(
-                    containerId,
                     "=== DocumentDB is ready ===",
                     cts.Token);
-                Assert.Contains("=== DocumentDB is ready ===", logs, StringComparison.Ordinal);
+                Assert.Contains(
+                    seedOnFirstStart ? "Custom data already initialized" : "this data volume already holds collections",
+                    logs,
+                    StringComparison.Ordinal);
 
                 var connectionString = await app.GetConnectionStringAsync("appdb", cts.Token);
                 var database = await ConnectAsync(connectionString!, "appdb", cts.Token);
@@ -723,7 +802,8 @@ public class DocumentDBFeatureMatrixEndToEndTests
     [Theory]
     [Trait("Shard", "3")]
     [InlineData("pg17-0.114.0", "pg17-0.114.0")]
-    [InlineData(null, "pg17-1.2.0")]
+    [InlineData("pg17-1.2.0", "pg17-1.2.0")]
+    [InlineData(null, "pg17-1.3.0")]
     public async Task DebugLogLevelEmitsGatewayOutput(string? imageTag, string expectedImageTag)
     {
         RequireDocker();
@@ -768,19 +848,23 @@ public class DocumentDBFeatureMatrixEndToEndTests
             containerId,
             GatewayDebugInsertRegex,
             cts.Token);
-        Assert.Matches(GatewayDebugInsertRegex, logs);
+        // The quiet test must recognize the same gateway line when debug logging is on.
+        var insertLine = logs.Split('\n').First(line => GatewayDebugInsertRegex.IsMatch(line));
+        Assert.Matches(GatewaySeverityLineRegex, insertLine);
     }
 
-    [Fact]
+    [Theory]
     [Trait("Shard", "3")]
-    public async Task QuietLogLevelSuppressesReleasedGatewayOutput()
+    [InlineData(DocumentDBVersions.V1_2_0)]
+    [InlineData(ReleasedVersion)]
+    public async Task QuietLogLevelSuppressesReleasedGatewayOutput(string version)
     {
         RequireDocker();
 
         using var cts = CreateEndToEndTimeoutSource();
         using var scenario = new EnvironmentScope(
             (AppHost.ScenarioEnvironmentVariable, AppHost.QuietLogLevelScenario),
-            (AppHost.ImageTagEnvironmentVariable, ReleasedTag(17)));
+            (AppHost.ImageTagEnvironmentVariable, $"pg17-{version}"));
 
         var appHost = await DistributedApplicationTestingBuilder.CreateAsync<AppHost>(cts.Token);
         await using var app = await appHost.BuildAsync(cts.Token);
@@ -873,15 +957,12 @@ public class DocumentDBFeatureMatrixEndToEndTests
             Assert.Contains("del(.TelemetryOptions.Metrics", command[1], StringComparison.Ordinal);
             Assert.DoesNotContain(".TelemetryOptions.Metrics.", command[1], StringComparison.Ordinal);
 
-            // Without the wrapper the shipped SetupConfiguration.json would still pin metrics off,
-            // and the gateway would report a Metrics section in its telemetry configuration.
             var gatewayLogs = await WaitForContainerLogAsync(
                 containerId,
                 "Starting server with configuration",
                 cts.Token);
-            // The metrics object is gone from the JSON entirely, so the OTEL_* variables decide;
-            // the identity keys go with it because the scenario supplies serviceName and
-            // serviceVersion explicitly.
+            // From 1.3.0 the stock JSON omits Metrics. The wrapper must still remove the shipped
+            // service name so the explicit serviceName and serviceVersion take effect.
             var telemetry = GatewayTelemetryConfigurationLog.Parse(gatewayLogs);
             Assert.False(telemetry.HasMetricsSection, telemetry.ToString());
             Assert.Null(telemetry.ServiceName);
@@ -899,6 +980,11 @@ public class DocumentDBFeatureMatrixEndToEndTests
             Assert.Equal("sum", exported.GetValueOrDefault("docdb.gateway.operations"));
             Assert.Equal("sum", exported.GetValueOrDefault("docdb.gateway.documents.inserted"));
             Assert.Equal("sum", exported.GetValueOrDefault("docdb.gateway.documents.deleted"));
+            Assert.Equal("histogram", exported.GetValueOrDefault("docdb.gateway.operation.duration"));
+            Assert.Equal("gauge", exported.GetValueOrDefault("docdb.backend.connection_pool.usage"));
+            Assert.Equal("gauge", exported.GetValueOrDefault("docdb.backend.connection_pool.limit"));
+            Assert.Equal("gauge", exported.GetValueOrDefault("docdb.backend.connection_pool.wait.active"));
+            Assert.Equal("sum", exported.GetValueOrDefault("docdb.backend.connection.create.count"));
         }
         finally
         {
@@ -1440,9 +1526,8 @@ public class DocumentDBFeatureMatrixEndToEndTests
     {
         // The manifest is what azd deploys. Running exactly what it names - image, entrypoint,
         // args and environment - against a real collector is the only assertion that proves the
-        // published artifact is deployable and that metrics actually leave the gateway. If the
-        // wrapper were dropped, the shipped SetupConfiguration.json would keep metrics off and no
-        // metric would ever arrive, so this fails rather than passing vacuously.
+        // published artifact is deployable and that metrics leave the gateway under the requested
+        // service name.
         RequireDocker();
 
         using var cts = CreateEndToEndTimeoutSource();
@@ -1466,8 +1551,7 @@ public class DocumentDBFeatureMatrixEndToEndTests
             if (serviceName is null)
             {
                 // No typed endpoint either: this half also proves the generic
-                // OTEL_EXPORTER_OTLP_ENDPOINT fallback still reaches the gateway, which it cannot
-                // if the shipped Metrics.OtlpEndpoint survives in the configuration file.
+                // OTEL_EXPORTER_OTLP_ENDPOINT fallback reaches the gateway.
                 documentDB
                     .WithEnvironment("OTEL_EXPORTER_OTLP_ENDPOINT", collectorEndpoint)
                     .WithEnvironment("OTEL_METRIC_EXPORT_INTERVAL", "1000")
@@ -1558,11 +1642,10 @@ public class DocumentDBFeatureMatrixEndToEndTests
 
             var logs = await WaitForContainerLogAsync(containerName, "Starting server with configuration", cts.Token);
 
-            // The published entrypoint has to leave the gateway with no JSON metrics pin, while
-            // the tracing block this package does not manage stays exactly as shipped.
+            // The stock 1.3.0 file leaves both signals to the environment.
             var telemetry = GatewayTelemetryConfigurationLog.Parse(logs);
             Assert.False(telemetry.HasMetricsSection, telemetry.ToString());
-            Assert.False(telemetry.TracingEnabled, telemetry.ToString());
+            Assert.Null(telemetry.TracingEnabled);
 
             // Identity is only taken from the caller when the caller asked for it; otherwise the
             // configuration file keeps the value it shipped with.
@@ -1728,6 +1811,7 @@ public class DocumentDBFeatureMatrixEndToEndTests
             // survives because no serviceName override was supplied.
             var telemetry = GatewayTelemetryConfigurationLog.Parse(logs);
             Assert.Equal("aspire-custom-config", telemetry.ServiceName);
+            Assert.False(telemetry.TracingEnabled, telemetry.ToString());
 
             // ...and the Metrics object that declared Enabled: true is gone, so the environment
             // decides.
@@ -1825,7 +1909,8 @@ public class DocumentDBFeatureMatrixEndToEndTests
 
         // The user is missing, not the server: anything but an authentication failure (a refused
         // or dropped connection, a timeout with no server at all) would pass a looser check.
-        Assert.IsType<MongoAuthenticationException>(failure);
+        var authFailure = Assert.IsType<MongoAuthenticationException>(failure);
+        Assert.Contains(AuthenticationFailureMessage, authFailure.GetBaseException().Message, StringComparison.Ordinal);
     }
 
     // ------------------------------------------------------------------
@@ -1886,6 +1971,7 @@ public class DocumentDBFeatureMatrixEndToEndTests
     [InlineData("pg17-0.117.0", "pglz")]
     [InlineData("pg17-1.0.0", "lz4")]
     [InlineData("pg17-1.2.0", "lz4")]
+    [InlineData("pg17-1.3.0", "lz4")]
     public async Task PostgresEndpointReportsTheImageToastCompressionDefault(string imageTag, string expected)
     {
         await AssertPostgresExtrasAsync(imageTag, expected);
@@ -1951,33 +2037,30 @@ public class DocumentDBFeatureMatrixEndToEndTests
         }
     }
 
-    [Fact]
+    [Theory]
     [Trait("Shard", "3")]
-    public async Task ReservedUserNameFailsBeforeTheReleasedImageStarts()
+    [InlineData(ReleasedVersion, AppHost.ReservedUserName, "username 'pgadmin' uses reserved prefix 'pg'")]
+    [InlineData(ReleasedVersion, "root", "username 'root' is reserved by PostgreSQL or DocumentDB")]
+    [InlineData(DocumentDBVersions.V1_2_0, "root", "Username is reserved, use a different username.")]
+    public async Task ReservedUserNameFailsAtStartup(string version, string userName, string expected)
     {
         RequireDocker();
 
         using var cts = CreateEndToEndTimeoutSource();
         using var scenario = new EnvironmentScope(
             (AppHost.ScenarioEnvironmentVariable, AppHost.ReservedUserNameScenario),
-            (AppHost.ImageTagEnvironmentVariable, ReleasedTag(17)));
+            (AppHost.ImageTagEnvironmentVariable, $"pg17-{version}"));
 
         var appHost = await DistributedApplicationTestingBuilder.CreateAsync<AppHost>(cts.Token);
+        appHost.Configuration["Parameters:docdbuser"] = userName;
         await using var app = await appHost.BuildAsync(cts.Token);
         await app.StartAsync(cts.Token);
 
         var appModel = app.Services.GetRequiredService<DistributedApplicationModel>();
         var server = Assert.Single(Snapshot<DocumentDBServerResource>(appModel.Resources));
         var containerId = await GetContainerIdAsync(app, server.Name, cts.Token);
-        var logs = await WaitForContainerLogAsync(
-            containerId,
-            $"username '{AppHost.ReservedUserName}' uses reserved prefix 'pg'",
-            cts.Token);
-
-        Assert.Contains(
-            $"username '{AppHost.ReservedUserName}' uses reserved prefix 'pg'",
-            logs,
-            StringComparison.Ordinal);
+        var logs = await WaitForContainerLogAsync(containerId, expected, cts.Token);
+        Assert.Contains(expected, logs, StringComparison.Ordinal);
         await WaitForResourceFailureAsync(app, server.Name, cts.Token);
     }
 

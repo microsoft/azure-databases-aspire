@@ -23,6 +23,7 @@ public class DocumentDBVersionSelectionTests
         var server = Assert.Single(appModel.Resources.OfType<DocumentDBServerResource>());
         var image = Assert.Single(server.Annotations.OfType<ContainerImageAnnotation>());
 
+        Assert.Equal("1.3.0", DocumentDBVersions.Latest);
         Assert.Equal($"pg17-{DocumentDBVersions.Latest}", image.Tag);
         Assert.Equal($"pg17-{DocumentDBVersions.Latest}", DocumentDBContainerImageTags.Tag);
     }
@@ -43,6 +44,7 @@ public class DocumentDBVersionSelectionTests
         { DocumentDBVersion.V0_117_0, "pg17-0.117.0" },
         { DocumentDBVersion.V1_0_0, "pg17-1.0.0" },
         { DocumentDBVersion.V1_2_0, "pg17-1.2.0" },
+        { DocumentDBVersion.V1_3_0, "pg17-1.3.0" },
     };
 
     [Fact]

@@ -175,9 +175,11 @@ public static class DocumentDBBuilderExtensions
     private const int DefaultPostgresContainerPort = 9712;
     private const string DefaultHealthCheckDatabaseName = "admin";
     private static readonly Version FirstGatewayTelemetryConfigurationVersion = new(0, 116, 0);
+    private static readonly Version FirstPasswordFileVersion = new(1, 3, 0);
 
     private const string UserEnvVarName = "USERNAME";
     private const string PasswordEnvVarName = "PASSWORD";
+    private const string PasswordFileEnvVarName = "PASSWORD_FILE";
     private const string LogLevelEnvVarName = "DOCUMENTDB_LOG_LEVEL";
     private const string LegacyLogLevelEnvVarName = "LOG_LEVEL";
     private const string InitDataEnvVarName = "INIT_DATA";
@@ -606,19 +608,17 @@ public static class DocumentDBBuilderExtensions
     /// <para>
     /// The <c>TelemetryOptions.Metrics</c> object is removed whole, not key by key, because this
     /// API owns the metrics signal end to end. Any surviving key re-pins that setting ahead of
-    /// the documented environment precedence - the shipped
-    /// <c>OtlpEndpoint: http://localhost:4317</c> would beat
+    /// the documented environment precedence - the
+    /// <c>OtlpEndpoint: http://localhost:4317</c> shipped through <c>1.2.0</c> would beat
     /// <c>OTEL_EXPORTER_OTLP_METRICS_ENDPOINT</c> and <c>OTEL_EXPORTER_OTLP_ENDPOINT</c> and
     /// export metrics into the container itself - and enumerating the keys individually would
     /// silently leave any field a later gateway release adds authoritative over the environment.
-    /// Removing the object costs nothing on the stock image: the values it ships are the
-    /// gateway's own compiled-in defaults.
+    /// From <c>1.3.0</c> only a custom configuration needs this object removed.
     /// </para>
     /// <para>
-    /// The identity keys are different: they are shared with tracing, and the shipped
-    /// <c>ServiceName</c> is not the gateway's compiled-in default, so removing it would silently
-    /// rename every signal. They are removed only when the caller explicitly supplied the
-    /// corresponding parameter. <c>TelemetryOptions.Tracing</c> is never touched.
+    /// Metrics and tracing share the service identity. Removing <c>ServiceName</c> would let an
+    /// ambient <c>OTEL_SERVICE_NAME</c> rename both signals. Remove each identity key only if
+    /// the caller supplied the corresponding parameter. Leave <c>TelemetryOptions.Tracing</c> intact.
     /// </para>
     /// </remarks>
     private static string BuildOpenTelemetryGatewayConfigurationFilter(
@@ -648,6 +648,9 @@ public static class DocumentDBBuilderExtensions
     /// extension method then the dependent resource will wait until the DocumentDB server responds to ping.
     /// This version of the package defaults to the <inheritdoc cref="DocumentDBContainerImageTags.Tag"/> tag of the <inheritdoc cref="DocumentDBContainerImageTags.Image"/> container image.
     /// From <c>v1.0-0</c> that image sends usage telemetry by default; see <see cref="WithoutUsageTelemetry"/>.
+    /// From <c>1.3.0</c> each start reapplies the configured password to the managed user,
+    /// including on a persisted volume. Use <see cref="WithoutUserCreation"/> with the
+    /// existing credentials to leave that user's password alone.
     /// The official image is pulled on every start (<see cref="ImagePullPolicy.Always"/>), because upstream
     /// rebuilds a published tag in place to ship security fixes; call
     /// <see cref="ContainerResourceBuilderExtensions.WithImagePullPolicy{T}(IResourceBuilder{T}, ImagePullPolicy)"/>
@@ -671,8 +674,22 @@ public static class DocumentDBBuilderExtensions
     /// <param name="builder">The <see cref="IDistributedApplicationBuilder"/>.</param>
     /// <param name="name">The name of the resource. This name will be used as the connection string name when referenced in a dependency.</param>
     /// <param name="port">The host port for DocumentDB.</param>
-    /// <param name="userName">A parameter that contains the DocumentDB server user name, or <see langword="null"/> to use a default value.</param>
-    /// <param name="password">A parameter that contains the DocumentDB server password, or <see langword="null"/> to use a generated password.</param>
+    /// <param name="userName">
+    /// The server user name, defaulting to <c>admin</c>. The image validates the name at startup.
+    /// Avoid <c>public</c> and <c>none</c>. The <c>1.2.0</c> server rejects built-in role
+    /// names such as <c>root</c>, <c>readWrite</c>, <c>backup</c> or <c>dbOwner</c> during
+    /// user creation. From <c>1.3.0</c> the image rejects them before starting PostgreSQL.
+    /// For an existing user named after a built-in role, use <see cref="WithoutUserCreation"/>
+    /// and supply the stored credentials.
+    /// </param>
+    /// <param name="password">
+    /// The server password, generated when omitted. Through <c>1.2.0</c> an existing user keeps
+    /// its password. From <c>1.3.0</c> the image requires a single line of UTF-8 text without
+    /// control characters and reapplies it on each start unless <see cref="WithoutUserCreation"/>
+    /// is set. This method supplies <c>PASSWORD</c> for the image and uses the same parameter
+    /// for connection strings. Use a secret parameter here. The image rejects <c>PASSWORD_FILE</c>
+    /// and <c>--password-file</c> when <c>PASSWORD</c> is supplied.
+    /// </param>
     /// <returns>A reference to the <see cref="IResourceBuilder{T}"/>.</returns>
     /// <example>
     /// <code>
@@ -1826,6 +1843,11 @@ public static class DocumentDBBuilderExtensions
     /// images have no such interlock, so concurrent use has to be avoided by construction.
     /// </para>
     /// <para>
+    /// Reuse a cluster with the same PostgreSQL major. From <c>1.3.0</c> the image refuses a
+    /// different major and rejects a <c>DATA_PATH</c> containing spaces, tabs, newlines,
+    /// backslashes, <c>*</c>, <c>?</c> or <c>[</c>.
+    /// </para>
+    /// <para>
     /// The data directory must be writable. The entrypoint takes ownership of it (the container's
     /// <c>documentdb</c> runtime user) and PostgreSQL initialises and writes WAL there, so
     /// <paramref name="isReadOnly"/> is rejected rather than being allowed to fail at startup; before
@@ -1889,7 +1911,8 @@ public static class DocumentDBBuilderExtensions
     /// running container at a time.
     /// </para>
     /// <para>
-    /// Point the mount at a directory that is empty or holds an existing DocumentDB cluster.
+    /// Point the mount at a directory that is empty or holds an existing DocumentDB cluster
+    /// of the same PostgreSQL major. From <c>1.3.0</c> the image checks that major at startup.
     /// A directory that contains anything else (a stray <c>.gitkeep</c> or <c>.DS_Store</c> is
     /// enough) is refused, not cleaned: the container logs <c>Directory /data exists but doesn't
     /// appear to contain a valid PostgreSQL data directory</c>, never starts PostgreSQL, and exits
@@ -2240,6 +2263,8 @@ public static class DocumentDBBuilderExtensions
     /// directory — two PostgreSQL instances on one data directory corrupt it;</description></item>
     /// <item><description>a <c>-d</c> / <c>--data-path</c> command-line argument, which is a
     /// second, unmodelled channel for the same setting.</description></item>
+    /// <item><description>a <c>PASSWORD_FILE</c> or <c>--password-file</c> setting that
+    /// conflicts with the supplied password on Local images from <c>1.3.0</c>.</description></item>
     /// </list>
     /// <para>
     /// The shared-directory rule is version-sensitive. From
@@ -2307,9 +2332,9 @@ public static class DocumentDBBuilderExtensions
         var commandLineGuard = EnsureTerminalGuard(builder);
         commandLineGuard.AddCommandLineStep(
             TerminalCommandLineDataStorageRank,
-            state => RejectReservedDataPathArguments(resource, state.Args));
+            state => RejectReservedEntrypointArguments(resource, state.Args));
         commandLineGuard.AddCommandLineValidation(
-            state => RejectReservedDataPathArguments(resource, CallerArguments(state)));
+            state => RejectReservedEntrypointArguments(resource, CallerArguments(state)));
 
         // Installed before AddDocumentDB returns, not at the first lifecycle phase. Aspire records
         // each callback's result the first time a pipeline is gathered and then takes the last
@@ -2400,6 +2425,14 @@ public static class DocumentDBBuilderExtensions
         environmentCallback = new EnvironmentCallbackAnnotation(async context =>
         {
             EnsureGuardRunsLast(resource, environmentCallback!, "environment");
+
+            // The image treats an empty PASSWORD_FILE as unset. A deferred path must stay
+            // opaque to the guard, including when publishing a manifest.
+            if (context.EnvironmentVariables.TryGetValue(PasswordFileEnvVarName, out var passwordFile) &&
+                passwordFile is not (null or ""))
+            {
+                RejectConflictingPasswordFile(resource);
+            }
 
             RejectMountTargetsThatEscapeContainerRoot(resource);
 
@@ -3481,18 +3514,28 @@ public static class DocumentDBBuilderExtensions
     }
 
     /// <summary>
-    /// Refuses <c>-d</c> and <c>--data-path</c>, the container entrypoint's own way of setting the
-    /// data directory.
+    /// From 1.3.0 the Local entrypoint refuses a password file alongside the password supplied
+    /// by AddDocumentDB. Report the conflict without resolving or logging the file path.
+    /// </summary>
+    private static void RejectConflictingPasswordFile(IResource resource)
+    {
+        if (ResolveEffectiveImage(resource).KnownVersion is { } version && version >= FirstPasswordFileVersion)
+        {
+            throw new InvalidOperationException(
+                $"DocumentDB resource '{resource.Name}' cannot use {PasswordFileEnvVarName} or " +
+                $"'--password-file' because AddDocumentDB supplies {PasswordEnvVarName}. " +
+                "Remove the file setting and pass a secret password parameter to AddDocumentDB.");
+        }
+    }
+
+    /// <summary>
+    /// Refuses <c>-d</c> and <c>--data-path</c> overrides and conflicting <c>--password-file</c>
+    /// options in the container entrypoint arguments.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// <c>--data-path</c> is documented by the image as "Overrides DATA_PATH environment variable",
-    /// and the entrypoint does exactly that: <c>export DATA_PATH=$1</c> while parsing arguments,
-    /// before <c>DATA_PATH=${DATA_PATH:-/data}</c> applies the default. A resource that passes it
-    /// would move its data directory somewhere the environment never mentions, past every rule
-    /// this guard applies. <c>-d</c> is not accepted by the images this package supports — the
-    /// entrypoint answers <c>Unknown option -d</c> and exits 1 — and is reserved here so that a
-    /// future short form cannot become a silent second channel.
+    /// The image's <c>--data-path</c> overrides <c>DATA_PATH</c> after this guard has checked it.
+    /// Reserve <c>-d</c> as well in case a future image accepts that short form.
     /// </para>
     /// <para>
     /// The argument is refused rather than honoured. Following it would mean resolving the
@@ -3510,13 +3553,11 @@ public static class DocumentDBBuilderExtensions
     /// else it could resolve to <c>--data-path</c>, and the resource is failed instead.
     /// </para>
     /// </remarks>
-    private static void RejectReservedDataPathArguments(IResource resource, IEnumerable<object> arguments)
+    private static void RejectReservedEntrypointArguments(IResource resource, IEnumerable<object> arguments)
     {
-        // Mirrors the entrypoint's own cursor: an option that takes a value consumes exactly the
-        // next token, whatever that token looks like. Tracking that for literal tokens too is what
-        // keeps the two cursors together — '--username --owner X' feeds '--owner' to '--username'
-        // and then reads 'X' as an option name, and a model that only tracked deferred tokens would
-        // have believed 'X' was sheltered.
+        // Through 1.2.0 '--username --owner X' consumes '--owner' as the value and reads 'X'
+        // as an option name. From 1.3.0 the image rejects the missing value before reaching 'X'.
+        // Track literal operands too so the guard covers both cases.
         var expectOperand = false;
 
         foreach (var argument in arguments)
@@ -3551,6 +3592,11 @@ public static class DocumentDBBuilderExtensions
                 name = text[..separator];
             }
 
+            if (string.Equals(name, "--password-file", StringComparison.Ordinal))
+            {
+                RejectConflictingPasswordFile(resource);
+            }
+
             if (string.Equals(name, "--data-path", StringComparison.Ordinal) ||
                 string.Equals(name, "-d", StringComparison.Ordinal))
             {
@@ -3565,8 +3611,8 @@ public static class DocumentDBBuilderExtensions
                     $"— and remove the argument.");
             }
 
-            // An option written as '--option=value' carries its own operand, so the next token is
-            // read as an option name again.
+            // A joined '--option=value' cannot consume the next token. The 1.3.0 entrypoint
+            // rejects the joined spelling and requires a separate value.
             expectOperand = separator < 0 && s_valueTakingEntrypointOptions.Contains(name);
         }
     }
@@ -3582,13 +3628,15 @@ public static class DocumentDBBuilderExtensions
     /// here because they are what the connection string this package generates authenticates with,
     /// so replacing one of them leaves the container and every consumer of the resource
     /// disagreeing about how to log in — and because a raw <c>--env</c> is where a password would
-    /// be written in the clear.
+    /// be written in the clear. <c>PASSWORD_FILE</c> conflicts with the supplied <c>PASSWORD</c>
+    /// on the 1.3.0 image.
     /// </remarks>
     private static readonly string[] s_guardOwnedEnvironmentVariables =
     [
         DataPathEnvVarName,
         UserEnvVarName,
         PasswordEnvVarName,
+        PasswordFileEnvVarName,
     ];
 
     /// <summary>
@@ -4022,10 +4070,11 @@ public static class DocumentDBBuilderExtensions
     /// token in that position is an operand rather than a possible <c>--data-path</c>.
     /// </summary>
     /// <remarks>
-    /// Taken from the entrypoint's own argument loop from <c>0.112.0</c> through <c>1.2.0</c>.
-    /// <c>--toast-compression</c> exists in <c>0.116.0</c> and from <c>1.0.0</c>, and
-    /// <c>--usage-telemetry</c> from <c>1.0.0</c>; older images reject them as unexpected
-    /// arguments, so keeping them here only affects which token is read as the operand.
+    /// Taken from the entrypoint's own argument loop from <c>0.112.0</c> through <c>1.3.0</c>.
+    /// <c>--toast-compression</c> exists in <c>0.116.0</c> and from <c>1.0.0</c>.
+    /// <c>--usage-telemetry</c> arrived in <c>1.0.0</c> and <c>--password-file</c> in <c>1.3.0</c>.
+    /// Older images reject these options, so including them here only affects which token
+    /// the guard reads as an operand.
     /// Options that take no operand (<c>-h</c>, <c>--help</c>, <c>--skip-init-data</c>,
     /// <c>--disable-extended-rum</c>, <c>--disable-usage-telemetry</c>) are deliberately
     /// absent: the token after one of those is read as the next option name. An option a future
@@ -4044,6 +4093,7 @@ public static class DocumentDBBuilderExtensions
         "--log-level",
         "--owner",
         "--password",
+        "--password-file",
         "--pg-port",
         "--start-pg",
         "--tlsMode",
@@ -4197,9 +4247,12 @@ public static class DocumentDBBuilderExtensions
     /// <remarks>
     /// The provided directory is bind-mounted at <c>/init_doc_db.d</c>, and the built-in sample data
     /// initialization is implicitly disabled so the mounted scripts are the only initialization source.
-    /// DocumentDB v0.116-0 records initialization attempts in the data directory. Scripts run once
-    /// for a new volume and are not reapplied when their contents change. A failed partial attempt is
-    /// also not automatically retried; use a fresh or reset volume after correcting the scripts.
+    /// From <c>0.116.0</c> the image records attempts in the data directory and skips scripts
+    /// already attempted. From <c>1.3.0</c> it also skips scripts if the volume already holds
+    /// collections and records the skip in <c>custom_data_succeeded</c>.
+    /// After a partial failure, restarting with the scripts mounted on <c>1.3.0</c> leaves the
+    /// image health probe unhealthy even when Aspire's authenticated ping succeeds. Use a fresh
+    /// volume to retry the corrected scripts.
     /// </remarks>
     /// <param name="builder">The resource builder for DocumentDB.</param>
     /// <param name="source">The source directory on the host to mount into the container.</param>
@@ -4287,10 +4340,15 @@ public static class DocumentDBBuilderExtensions
     /// upstream <c>CREATE_USER=false</c> environment variable.
     /// </summary>
     /// <remarks>
+    /// From <c>1.3.0</c> this also prevents the image from resetting an existing user's password
+    /// to the configured value at startup. Supply that user's current credentials to
+    /// <see cref="AddDocumentDB(IDistributedApplicationBuilder, string, int?, IResourceBuilder{ParameterResource}?, IResourceBuilder{ParameterResource}?)"/>.
+    /// <para>
     /// For curated images <c>0.112.0</c> and older, built-in sample initialization is enabled by
     /// default. On a fresh container, this method must be paired with
     /// <see cref="WithoutSampleData"/> so the default initialization does not require the skipped
     /// credentials.
+    /// </para>
     /// <para>
     /// For images from <c>0.113.0</c> onward, including <c>1.0.0</c>, built-in sample
     /// initialization does not run unless requested. A fresh container can therefore remain
@@ -4350,21 +4408,23 @@ public static class DocumentDBBuilderExtensions
     }
 
     /// <summary>
-    /// Enables or disables DocumentDB Local telemetry by setting the <c>ENABLE_TELEMETRY</c>
-    /// environment variable.
+    /// Sets the legacy DocumentDB Local <c>ENABLE_TELEMETRY</c> environment variable.
     /// </summary>
     /// <param name="builder">The resource builder for DocumentDB.</param>
-    /// <param name="enabled">Whether telemetry should be enabled.</param>
+    /// <param name="enabled">The value to write to <c>ENABLE_TELEMETRY</c>.</param>
     /// <returns>A reference to the <see cref="IResourceBuilder{T}"/>.</returns>
     /// <remarks>
-    /// The <c>ENABLE_TELEMETRY</c> environment variable is not consumed by the DocumentDB gateway
-    /// in container image v0.112-0 or later. On those images this method has no observable effect
-    /// on the running container. Use <see cref="WithOpenTelemetryMetrics(IResourceBuilder{DocumentDBServerResource}, string?, bool, TimeSpan?, TimeSpan?, string?, string?)"/>
-    /// to configure OTLP metrics export.
+    /// This setting has no effect on gateway metrics from <c>0.112.0</c> through <c>1.2.0</c>.
+    /// From <c>1.3.0</c> calling <c>WithTelemetry()</c> with its default value of <c>true</c>
+    /// has the same effect as <c>--enable-telemetry true</c>. The Local entrypoint sets
+    /// <c>OTEL_METRICS_ENABLED=true</c> unless that variable already has a value. Without
+    /// an endpoint the gateway targets <c>http://localhost:4317</c> inside the container.
+    /// <see cref="WithOpenTelemetryMetrics"/> sets the switch explicitly and wins in either
+    /// call order. Use <see cref="WithoutUsageTelemetry"/> for the separate usage reporting.
     /// </remarks>
     [Obsolete(
-        "ENABLE_TELEMETRY is not consumed by the DocumentDB gateway in container image v0.112-0 " +
-        "or later, so this method has no observable effect on those images. Use " +
+        "WithTelemetry() has no effect on gateway metrics from DocumentDB 0.112.0 through 1.2.0 " +
+        "and can enable them from 1.3.0. Use " +
         "WithOpenTelemetryMetrics(...) for OTLP metrics. This member is kept for binary " +
         "compatibility and may be removed in a future release.",
         error: false,
@@ -4396,10 +4456,19 @@ public static class DocumentDBBuilderExtensions
     /// <para>
     /// Starting with DocumentDB v0.116-0, the gateway resolves telemetry settings as
     /// <em>JSON &gt; environment variable &gt; default</em>, reading them from
-    /// <c>SetupConfiguration.json</c>, and the shipped file pins metrics off. Whenever this method
-    /// is called against an official <c>documentdb-local</c> image of that version or later, it
-    /// therefore wraps the container entrypoint so the container starts from a copy of that
-    /// configuration with the shadowing keys removed. The copy is derived from the same directory
+    /// <c>SetupConfiguration.json</c>. The shipped file pins metrics off through <c>1.2.0</c>.
+    /// From <c>1.3.0</c> the stock file omits both signal sections. The gateway reads
+    /// <c>OTEL_METRICS_ENABLED</c> and <c>OTEL_TRACES_ENABLED</c> independently, both off by
+    /// default. <c>AddDocumentDB</c> does not call <c>WithOtlpExporter()</c>. An Aspire-supplied
+    /// endpoint alone enables neither signal. Traces use <c>OTEL_EXPORTER_OTLP_TRACES_ENDPOINT</c>,
+    /// then <c>OTEL_EXPORTER_OTLP_ENDPOINT</c>, then <c>http://localhost:4317</c> inside the
+    /// container. The shipped <c>TelemetryOptions.ServiceName</c> still takes precedence over
+    /// <c>OTEL_SERVICE_NAME</c>.
+    /// </para>
+    /// <para>
+    /// On official <c>documentdb-local</c> images from <c>0.116.0</c> this method
+    /// wraps the entrypoint so the container starts from a copy of the configuration with the
+    /// shadowing keys removed. The copy is derived from the same directory
     /// the image's own entrypoint would read: an explicit <c>CONFIG_DIR</c>, else the packaged
     /// <c>/etc/documentdb/gateway</c> layout when present, else
     /// <c>$GATEWAY_HOME/pg_documentdb_gw</c>.
@@ -4413,8 +4482,7 @@ public static class DocumentDBBuilderExtensions
     /// documented below, such as the <c>OTEL_EXPORTER_OTLP_ENDPOINT</c> fallback. The shared
     /// identity keys are removed only
     /// when the corresponding parameter was explicitly supplied on some call, and
-    /// <c>TelemetryOptions.Tracing</c> is never touched, so the stock image keeps its shipped
-    /// service identity and its disabled tracing.
+    /// <c>TelemetryOptions.Tracing</c> is never touched.
     /// </para>
     /// <para>
     /// Because the gateway builds one OpenTelemetry <c>Resource</c> for all signals, supplying
@@ -4452,9 +4520,11 @@ public static class DocumentDBBuilderExtensions
     /// </list>
     /// </para>
     /// <para>
-    /// When <paramref name="endpoint"/> is omitted, the gateway falls back to the standard OTLP/gRPC
-    /// default (<c>http://localhost:4317</c>). In an Aspire container scenario, that fallback is
-    /// rarely reachable, so an explicit endpoint pointing to your collector is recommended.
+    /// When <paramref name="endpoint"/> is omitted, the gateway checks
+    /// <c>OTEL_EXPORTER_OTLP_METRICS_ENDPOINT</c>, then <c>OTEL_EXPORTER_OTLP_ENDPOINT</c>,
+    /// then <c>http://localhost:4317</c> inside the container. An endpoint supplied by Aspire
+    /// can direct an enabled signal, but setting the endpoint alone enables neither metrics
+    /// nor tracing. This method sets <c>OTEL_METRICS_ENABLED</c> explicitly.
     /// </para>
     /// <para>
     /// <paramref name="exportInterval"/> and <paramref name="timeout"/> are written as integer
@@ -4468,8 +4538,7 @@ public static class DocumentDBBuilderExtensions
     /// OTLP/gRPC endpoint of the collector that should receive metrics. When provided, sets
     /// <c>OTEL_EXPORTER_OTLP_METRICS_ENDPOINT</c> (which takes precedence over the generic
     /// <c>OTEL_EXPORTER_OTLP_ENDPOINT</c> per the OpenTelemetry specification). Defaults to
-    /// <see langword="null"/> (leave the environment variable unset; gateway falls back to its
-    /// own default).
+    /// <see langword="null"/> to preserve any existing endpoint settings.
     /// </param>
     /// <param name="enabled">
     /// Whether metrics export is enabled. Sets <c>OTEL_METRICS_ENABLED</c>. Defaults to
@@ -4655,8 +4724,8 @@ public static class DocumentDBBuilderExtensions
                     throw new InvalidOperationException(
                         $"DocumentDB resource '{builder.Resource.Name}' replaced the container " +
                         $"entrypoint installed by WithOpenTelemetryMetrics() with " +
-                        $"'{builder.Resource.Entrypoint ?? "<none>"}'. The OpenTelemetry " +
-                        $"environment variables would be silently ignored on DocumentDB " +
+                        $"'{builder.Resource.Entrypoint ?? "<none>"}'. SetupConfiguration.json " +
+                        $"can override the OpenTelemetry environment variables on DocumentDB " +
                         $"v{FirstGatewayTelemetryConfigurationVersion} and later.");
                 }
 
@@ -4669,10 +4738,9 @@ public static class DocumentDBBuilderExtensions
                     $"DocumentDB resource '{builder.Resource.Name}' sets the container " +
                     $"entrypoint to '{callerEntrypoint}', but WithOpenTelemetryMetrics() has " +
                     $"to own the entrypoint on DocumentDB " +
-                    $"v{FirstGatewayTelemetryConfigurationVersion} and later. Those images " +
-                    $"ship a SetupConfiguration.json whose telemetry values take precedence " +
-                    $"over OTEL_* environment variables, so the metrics settings would be " +
-                    $"silently ignored. Recovery: drop the custom entrypoint, or drop " +
+                    $"v{FirstGatewayTelemetryConfigurationVersion} and later. Telemetry settings " +
+                    $"in SetupConfiguration.json take precedence over OTEL_* environment " +
+                    $"variables. Recovery: drop the custom entrypoint, or drop " +
                     $"WithOpenTelemetryMetrics() and configure telemetry from your own " +
                     $"entrypoint.");
             }
@@ -5329,8 +5397,8 @@ public static class DocumentDBBuilderExtensions
                 $"DocumentDB resource '{resource.Name}' needs the WithOpenTelemetryMetrics() " +
                 $"compatibility wrapper on its container command line, but the finished command " +
                 $"line does not carry it. On DocumentDB " +
-                $"v{FirstGatewayTelemetryConfigurationVersion} and later the OTEL_* environment " +
-                $"variables would be silently ignored. Recovery: select the image before " +
+                $"v{FirstGatewayTelemetryConfigurationVersion} and later SetupConfiguration.json " +
+                $"can override OTEL_* environment variables. Recovery: select the image before " +
                 $"configuring metrics.");
         }
 
@@ -5525,7 +5593,8 @@ public static class DocumentDBBuilderExtensions
     /// Container images up to and including <c>0.113.0</c> rejected plain connections regardless
     /// of that setting. Set <c>.WithEnvironment("TLS_MODE", "requireTLS")</c> to make the
     /// container reject plain connections; combining that with <c>UseTls(false)</c> is
-    /// self-contradictory and connections will fail.
+    /// self-contradictory and connections will fail. From <c>1.3.0</c> the entrypoint omits
+    /// rejected option values from its diagnostics. Check <c>TLS_MODE</c> in the AppHost.
     /// </remarks>
     /// <param name="builder">The resource builder for DocumentDB.</param>
     /// <param name="useTls">Whether to enable TLS. Defaults to <see langword="true"/>.</param>
@@ -5581,7 +5650,9 @@ public static class DocumentDBBuilderExtensions
     /// <para>
     /// The selected version is combined with the currently selected
     /// <see cref="DocumentDBPostgresVersion"/> (default <see cref="DocumentDBPostgresVersion.Pg17"/>)
-    /// to produce the container image tag <c>pgN-X.Y.Z</c>.
+    /// to produce the container image tag <c>pgN-X.Y.Z</c>. Keep the same PostgreSQL major
+    /// when upgrading a persisted volume. From <c>1.2.0</c> startup updates the DocumentDB
+    /// extensions on that volume and the update is one way.
     /// </para>
     /// <para>
     /// <b>Precedence:</b> for the image tag, the most recent of <see cref="WithDocumentDBVersion"/>,
@@ -5629,7 +5700,9 @@ public static class DocumentDBBuilderExtensions
     /// <para>
     /// The selected variant is combined with the currently selected
     /// <see cref="DocumentDBVersion"/> (or <see cref="DocumentDBVersions.Latest"/> by default)
-    /// to produce the container image tag <c>pgN-X.Y.Z</c>.
+    /// to produce the container image tag <c>pgN-X.Y.Z</c>. From <c>1.3.0</c> the image refuses
+    /// an existing cluster from another PostgreSQL major. To change majors, dump the data on
+    /// the original major and restore it into a new volume.
     /// </para>
     /// <para>
     /// <b>Precedence:</b> see <see cref="WithDocumentDBVersion"/> — last call wins.

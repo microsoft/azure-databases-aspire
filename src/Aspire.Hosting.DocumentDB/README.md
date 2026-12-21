@@ -76,18 +76,18 @@ The Aspire integration handles connection string resolution, TLS configuration, 
 | `.WithDataVolume(name?, isReadOnly?, targetPath?)` | Persist data with a Docker volume (`isReadOnly: true` is rejected) |
 | `.WithDataBindMount(source, isReadOnly?)` | Persist data with a host directory mount (`isReadOnly: true` is rejected). Does **not** reliably survive a restart on Docker Desktop — see [Bind-mounted data fails to restart on Docker Desktop](https://github.com/microsoft/azure-databases-aspire/blob/main/docs/troubleshooting.md#bind-mounted-data-fails-to-restart-on-docker-desktop) |
 | `.WithLogLevel(level)` | Set gateway `DOCUMENTDB_LOG_LEVEL` and entrypoint-contract `LOG_LEVEL` (`Quiet`, `Error`, `Warn`, `Info`, `Debug`, `Trace`) |
-| `.WithInitData(source)` | Bind-mount initialization scripts to `/init_doc_db.d` and disable built-in sample data |
+| `.WithInitData(source)` | Mount scripts at `/init_doc_db.d` and disable sample data. From `1.3.0` the image skips the scripts on volumes that already hold collections. |
 | `.WithoutSampleData()` | Disable the built-in sample data initialization |
 | `.WithoutExtendedRum()` | Disable the `extended_rum` index access method (DocumentDB v0.111.0 through v0.114.0; no effect from v0.116.0) |
 | `.WithoutUsageTelemetry()` | Turn off the image's usage telemetry (DocumentDB v1.0.0+) |
-| `.WithoutUserCreation()` | Skip automatic user creation on container startup |
+| `.WithoutUserCreation()` | Skip automatic user creation and, from `1.3.0`, password resets on startup |
 | `.WithTlsCertificate(certPath, keyPath)` | Mount a custom TLS certificate and key into the container |
-| `.WithTelemetry(enabled?)` | **Obsolete.** No-op against gateway v0.112-0+; use `.WithOpenTelemetryMetrics(...)` instead. Kept for binary compatibility (`ASPIREDOCDB0001`). |
+| `.WithTelemetry(enabled?)` | **Obsolete** (`ASPIREDOCDB0001`). From `1.3.0`, `true` enables gateway metrics unless `OTEL_METRICS_ENABLED` already has a value. Use `.WithOpenTelemetryMetrics(...)` for explicit control. |
 | `.WithOpenTelemetryMetrics(endpoint?, enabled?, exportInterval?, timeout?, serviceName?, serviceVersion?)` | Enable OpenTelemetry metrics export from the gateway via OTLP/gRPC (container v0.112-0+). On v0.116-0 and later it also wraps the container entrypoint so the `OTEL_*` variables stay authoritative for the settings you supply; the wrapper is carried in `entrypoint`/`args` so published manifests stay deployable. |
 | `.WithOwner(owner)` | Set the existing PostgreSQL owner role used for DocumentDB operations |
 | `.UseTls(useTls?)` | Enable/disable TLS (default: enabled) |
 | `.AllowInsecureTls(allow?)` | Allow self-signed certs (default: enabled) |
-| `.WithDocumentDBVersion(version)` | Pin a curated DocumentDB version (default: latest known to this build) |
+| `.WithDocumentDBVersion(version)` | Pin a curated DocumentDB version. This build defaults to `1.3.0` (`pg17-1.3.0`). |
 | `.WithPostgresVersion(pgVersion)` | Choose PG15/16/17/18 backend variant (default: Pg17) |
 
 ### Additional container configuration
@@ -122,6 +122,14 @@ initialization source. Use `WithoutSampleData()` when you want to disable the
 built-in sample collections. It does not disable custom initialization scripts
 configured through `WithInitData(...)`.
 
+Avoid built-in role names such as `root`, `backup` and `read`. Version `1.2.0` rejects
+them during user creation. From `1.3.0` the image rejects them before PostgreSQL starts.
+For a `1.0.0` volume that already has such a user, supply its current credentials and
+call `WithoutUserCreation()`.
+
+Use a secret `password` parameter with `AddDocumentDB`. It sets `PASSWORD`, which conflicts
+with the `1.3.0` image's `PASSWORD_FILE` and `--password-file` options.
+
 For curated images 0.112.0 and older, built-in sample initialization is enabled
 by default, so `WithoutUserCreation()` must be paired with
 `WithoutSampleData()` on a fresh container. From 0.113.0 onward, including
@@ -137,6 +145,16 @@ initialization can fail if the skipped user does not already exist.
 container paths, so they can be supplied even when their host file names are
 identical.
 
+### Gateway metrics and tracing
+
+On `1.3.0` the stock gateway reads `OTEL_METRICS_ENABLED` and `OTEL_TRACES_ENABLED` from
+the container environment. Both default to `false`. An Aspire-supplied
+`OTEL_EXPORTER_OTLP_ENDPOINT` can route an enabled signal but cannot enable it.
+The gateway checks each signal's own endpoint first, then the shared endpoint, then
+`http://localhost:4317` inside the container. `WithOpenTelemetryMetrics(...)` takes
+precedence over `WithTelemetry()`. Pass `serviceName:` to override the shipped
+`documentdb_gateway` name for both signals.
+
 ### Usage telemetry
 
 From DocumentDB `1.0.0`, the default image sends usage telemetry: its version, platform and CPU
@@ -144,7 +162,7 @@ architecture at startup and then hourly. The receiving service also sees your ne
 don't treat it as anonymous. This package leaves the image default on. Turn it off with
 `.WithoutUsageTelemetry()`, or set `DO_NOT_TRACK=1` or `NO_ANALYTICS=1` on the resource with
 `.WithEnvironment(...)`. Variables set in your shell or CI job don't reach the container. See the
-upstream [privacy statement](https://github.com/documentdb/documentdb/blob/v1.2-0/documentdb-local/PRIVACY.md).
+upstream [privacy statement](https://github.com/documentdb/documentdb/blob/v1.3-0/documentdb-local/PRIVACY.md).
 
 ### Connection strings
 
@@ -155,6 +173,9 @@ mongodb://admin:<password>@<host>:<port>[/<database>]?authSource=admin&authMecha
 ```
 
 TLS and insecure TLS are enabled by default so the .NET MongoDB driver can connect to the self-signed certificate used by the DocumentDB Local container.
+
+On `1.3.0`, adding `w=2` to the connection string makes writes fail with `BadValue`.
+Use `w=1` or `w=majority` for acknowledged writes on a single node.
 
 ### Data persistence
 
@@ -171,22 +192,29 @@ layer, discarded with the container. From `0.116.0` the image declares `/data` a
 volume, so a run that mounts nothing there instead gets an anonymous volume whose lifetime the
 container runtime controls and which container removal can strand. `WithDataVolume()` and
 `WithDataBindMount(...)` mount on that same path, which both makes persistence intentional and,
-on those images, suppresses the anonymous volume. Pair either with stable credential parameters.
+on those images, suppresses the anonymous volume.
 
-The data directory must be writable, and must be empty or hold an existing DocumentDB cluster:
-`isReadOnly: true` is rejected, and a directory holding anything else is refused (not cleaned)
-by the container. From `0.116.0` it is also exclusive — only one running container at a time may
-use a given volume or host directory — and initialization (sample data or `WithInitData(...)`)
-runs once per data directory and is not retried after a failed attempt. On `0.114.0` and earlier
-there is no such marker: the requested initialization runs on every container start, so seed
-scripts used with persisted storage must be idempotent. See the
+On `1.0.0` and `1.2.0` an existing user keeps its stored password, so supply stable credential
+parameters. From `1.3.0` the image reapplies the configured or generated password to the managed
+user on every boot, overwriting changes made through a client. To keep the stored password,
+use `WithoutUserCreation()` with matching credentials.
+
+Use a writable, empty directory or an existing cluster of the same PostgreSQL major. From
+`1.3.0` the image refuses a different major. Keep the container data path free of spaces,
+tabs, newlines, backslashes, `*`, `?` and `[`.
+
+From `0.116.0` only one running container can use a data directory at a time. The image
+records custom initialization attempts and skips scripts already attempted. From `1.3.0`
+a partial failure keeps the image health probe unhealthy on restart while scripts are
+mounted, even if Aspire's authenticated ping succeeds. On `0.114.0` and earlier scripts run
+on every start, so use idempotent scripts with persisted storage. See the
 [configuration reference](https://github.com/microsoft/azure-databases-aspire/blob/main/docs/configuration.md#storage-requirements)
 for the full rules.
 
-Updating this package moves a persisted data directory to the new default image. From `1.2.0` the
-image updates the DocumentDB extensions in it when it starts, and that is one way: `1.0.0` and
-older images still start on the directory afterwards, but some commands fail. To stay on `1.0.0`, pin
-`.WithDocumentDBVersion(DocumentDBVersion.V1_0_0)`. See
+From `1.2.0` the image updates the DocumentDB extensions in a persisted data directory on startup.
+The update is one way. Before the first `1.3.0` start, back up your volume or pin the version you
+use now, for example `.WithDocumentDBVersion(DocumentDBVersion.V1_2_0)` for `1.2.0` or
+`.WithDocumentDBVersion(DocumentDBVersion.V1_0_0)` for `1.0.0`. See
 [Moving persisted data to a newer image](https://github.com/microsoft/azure-databases-aspire/blob/main/docs/configuration.md#moving-persisted-data-to-a-newer-image).
 
 `WithDataBindMount()` is not an equivalent choice on Docker Desktop. Its host file sharing does

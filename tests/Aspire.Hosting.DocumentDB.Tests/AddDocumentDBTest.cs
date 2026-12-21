@@ -3053,12 +3053,92 @@ public class AddDocumentDBTests
         Assert.Equal(2, arguments.Length);
     }
 
+    [Theory]
+    [InlineData(DistributedApplicationOperation.Run, false)]
+    [InlineData(DistributedApplicationOperation.Run, true)]
+    [InlineData(DistributedApplicationOperation.Publish, false)]
+    [InlineData(DistributedApplicationOperation.Publish, true)]
+    public async Task PasswordFileEnvironmentConflictsWithTheSuppliedPassword(DistributedApplicationOperation operation, bool deferred)
+    {
+        var appBuilder = CreateAppBuilder();
+        var server = appBuilder.AddDocumentDB("DocumentDB");
+        const string path = "/run/secrets/private-path";
+        if (deferred)
+        {
+            server.WithEnvironment("PASSWORD_FILE", appBuilder.AddParameter("file-path", path, secret: true));
+        }
+        else
+        {
+            server.WithEnvironment("PASSWORD_FILE", path);
+        }
+
+        using var app = appBuilder.Build();
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => ConfigureResourceAsync(app, "DocumentDB", operation: operation));
+
+        Assert.Contains("PASSWORD_FILE", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("AddDocumentDB supplies PASSWORD", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-path", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(DistributedApplicationOperation.Run, false)]
+    [InlineData(DistributedApplicationOperation.Run, true)]
+    [InlineData(DistributedApplicationOperation.Publish, false)]
+    [InlineData(DistributedApplicationOperation.Publish, true)]
+    public async Task PasswordFileArgumentConflictsWithTheSuppliedPassword(DistributedApplicationOperation operation, bool joined)
+    {
+        var appBuilder = CreateAppBuilder();
+        var server = appBuilder.AddDocumentDB("DocumentDB");
+        const string path = "/run/secrets/private-path";
+        if (joined)
+        {
+            server.WithArgs($"--password-file={path}");
+        }
+        else
+        {
+            server.WithArgs("--password-file", appBuilder.AddParameter("file-path", path, secret: true));
+        }
+
+        using var app = appBuilder.Build();
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => ConfigureArgumentsAsync(app, "DocumentDB", operation: operation));
+
+        Assert.Contains("--password-file", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("AddDocumentDB supplies PASSWORD", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-path", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("pg17-1.2.0", "/run/secrets/ignored")]
+    [InlineData("pg17-1.3.0", "")]
+    public async Task PasswordFileEnvironmentIsLeftAloneWhenTheImageIgnoresIt(string tag, string value)
+    {
+        var appBuilder = CreateAppBuilder();
+        appBuilder.AddDocumentDB("DocumentDB").WithImageTag(tag).WithEnvironment("PASSWORD_FILE", value);
+        using var app = appBuilder.Build();
+
+        var env = await ConfigureResourceAsync(app, "DocumentDB");
+        Assert.Equal(value, env["PASSWORD_FILE"]);
+    }
+
+    [Fact]
+    public async Task ACustomImageCanAcceptADeferredPasswordFileOperand()
+    {
+        var appBuilder = CreateAppBuilder();
+        var path = appBuilder.AddParameter("file-path", "/run/secrets/password");
+        appBuilder.AddDocumentDB("DocumentDB").WithImage("custom/documentdb", "pg17-1.3.0")
+            .WithArgs("--password-file", path);
+        using var app = appBuilder.Build();
+
+        var arguments = await ConfigureArgumentsAsync(app, "DocumentDB");
+        Assert.Equal(["--password-file", "/run/secrets/password"], arguments);
+    }
+
     /// <summary>
-    /// The entrypoint consumes exactly one token after a value-taking option, whatever that token
-    /// looks like. <c>--username --owner X</c> therefore feeds <c>--owner</c> to <c>--username</c>
-    /// and reads <c>X</c> as an option name — verified against the image, which answers
-    /// <c>Using username: --owner</c> and then honours <c>--data-path</c>. A model that only
-    /// tracked operands for deferred tokens would think <c>X</c> was sheltered by <c>--owner</c>.
+    /// Through 1.2.0 the entrypoint reads <c>--owner</c> in <c>--username --owner X</c> as the
+    /// username and treats <c>X</c> as an option name. From 1.3.0 it rejects the missing value.
+    /// The guard must still protect the older images.
     /// </summary>
     [Fact]
     public async Task ADeferredTokenAfterAnOptionThatWasItselfAnOperandIsRejected()
@@ -3076,9 +3156,8 @@ public class AddDocumentDBTests
     }
 
     /// <summary>
-    /// The same rule the other way round: a literal <c>--data-path</c> sitting in an operand
-    /// position is a value, not an option, and the entrypoint treats it as one
-    /// (<c>LOG_LEVEL=--data-path</c>). Failing it would be a false positive.
+    /// In an operand position <c>--data-path</c> cannot move the data directory. Older images
+    /// consume it as a value and 1.3.0 rejects it as a missing operand.
     /// </summary>
     [Fact]
     public async Task AReservedNameInAnOperandPositionIsNotAnOption()
@@ -3131,8 +3210,8 @@ public class AddDocumentDBTests
     }
 
     /// <summary>
-    /// An option that carries its own operand (<c>--option=value</c>) does not shelter the next
-    /// token either.
+    /// A joined <c>--option=value</c> cannot consume the next token. The 1.3.0 image also
+    /// rejects the joined spelling itself.
     /// </summary>
     [Fact]
     public async Task ADeferredTokenAfterAJoinedOptionIsRejected()
@@ -4442,6 +4521,36 @@ public class AddDocumentDBTests
 
         var env = await BuildEnvironmentVariablesAsync(containerResource);
         Assert.Equal(expectedValue, env["ENABLE_TELEMETRY"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AspireOtlpEndpointDoesNotEnableGatewaySignals(bool withExporter)
+    {
+        var appBuilder = CreateAppBuilder();
+        appBuilder.Configuration["ASPIRE_DASHBOARD_OTLP_ENDPOINT_URL"] = "http://otel-collector:4317";
+        var server = appBuilder.AddDocumentDB("DocumentDB");
+        if (withExporter)
+        {
+            server.WithOtlpExporter();
+        }
+
+        using var app = appBuilder.Build();
+        await PublishBeforeStartAsync(app);
+        await PublishBeforeResourceStartedAsync(app, server.Resource.Name);
+
+        // The exporter resolves the dashboard endpoint through the AppHost's services.
+        var result = await ExecutionConfigurationBuilder.Create(server.Resource)
+            .WithEnvironmentVariablesConfig()
+            .BuildAsync(appBuilder.ExecutionContext, NullLogger.Instance, CancellationToken.None);
+        Assert.Null(result.Exception);
+        var env = result.EnvironmentVariables.ToDictionary(entry => entry.Key, entry => entry.Value);
+
+        // From 1.3.0 the stock gateway reads the signal switches from the environment.
+        Assert.Equal(withExporter, env.ContainsKey("OTEL_EXPORTER_OTLP_ENDPOINT"));
+        Assert.False(env.ContainsKey("OTEL_METRICS_ENABLED"));
+        Assert.False(env.ContainsKey("OTEL_TRACES_ENABLED"));
     }
 
     [Fact]
@@ -6442,6 +6551,7 @@ public class AddDocumentDBTests
     public static TheoryData<string[]> ProtectedRuntimeEnvironmentCases => new()
     {
         { ["--env", "DATA_PATH=/runtime-secret"] },
+        { ["--env", "PASSWORD_FILE=/runtime-secret"] },
         { ["--env=CONFIG_DIR=/runtime-secret"] },
         { ["-e", "GATEWAY_HOME=/runtime-secret"] },
         { ["-eOTEL_METRICS_ENABLED=false"] },
