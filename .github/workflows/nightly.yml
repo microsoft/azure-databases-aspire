@@ -177,6 +177,7 @@ jobs:
           global-json-file: global.json
 
       - name: Set up the Aspire CLI bundle
+        if: steps.manifest.outputs.published == 'true'
         uses: ./.github/actions/setup-aspire-cli
 
       - name: Portability subset on arm64
