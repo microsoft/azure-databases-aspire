@@ -10,6 +10,6 @@ runs:
       run: |
         version=$(sed -n 's/.*"Aspire.AppHost.Sdk": *"\([^"]*\)".*/\1/p' global.json)
         [ -n "$version" ] || { echo "::error::No Aspire.AppHost.Sdk version in global.json"; exit 1; }
-        home="${RUNNER_TEMP}/aspire-home"
-        echo "ASPIRE_HOME=$home" >> "$GITHUB_ENV"
-        dotnet dnx --yes "aspire.cli@${version}" -- setup --install-path "$home"
+        export ASPIRE_HOME="${RUNNER_TEMP}/aspire-home"
+        echo "ASPIRE_HOME=$ASPIRE_HOME" >> "$GITHUB_ENV"
+        dotnet dnx --yes "aspire.cli@${version}" -- setup --install-path "$ASPIRE_HOME"
