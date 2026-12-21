@@ -676,7 +676,7 @@ public class AddDocumentDBTests
     {
         var appBuilder = CreateAppBuilder();
         appBuilder.AddDocumentDB("DocumentDB")
-            .WithDataVolume(name: "writable", targetPath: "/pgdata")
+            .WithEnvironment("DATA_PATH", "/pgdata")
             .WithBindMount("/host/data", "/pgdata", isReadOnly: true);
 
         using var app = appBuilder.Build();
