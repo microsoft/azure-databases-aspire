@@ -12,12 +12,11 @@ public class Program
         var builder = DistributedApplication.CreateBuilder(args);
 
         // Pinned deliberately: this end-to-end app gates the NuGet publish workflow, so it must
-        // run against a deterministic, known-good tag instead of floating on
-        // DocumentDBVersions.Latest (a mutable GHCR tag). Bump this pin as part of adopting each
-        // new DocumentDB version. The v0.112-0 floor is enforced by WithPostgresEndpoint()
+        // run against a deterministic, known-good tag. Bump this pin whenever
+        // DocumentDBVersions.Latest changes. The v0.112-0 floor is enforced by WithPostgresEndpoint()
         // itself; see https://github.com/microsoft/azure-databases-aspire/issues/71.
         builder.AddDocumentDB("documentdb")
-            .WithImageTag("pg17-1.2.0")
+            .WithImageTag("pg17-1.3.0")
             .WithPostgresEndpoint();
 
         // Test containers must not report usage telemetry; a CI runner's variables never reach them.

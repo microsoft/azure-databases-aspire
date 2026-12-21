@@ -63,10 +63,16 @@ Then inject `IMongoClient` wherever you need it. The connection string is resolv
 | `.WithDataBindMount(source, isReadOnly?)` | Persist data with a host directory mount (`isReadOnly: true` is rejected; does not reliably survive a restart on Docker Desktop — see [troubleshooting](docs/troubleshooting.md#bind-mounted-data-fails-to-restart-on-docker-desktop)) |
 | `.UseTls(useTls?)` | Enable/disable TLS (default: enabled) |
 | `.AllowInsecureTls(allowInsecureTls?)` | Allow self-signed certificates (default: enabled) |
-| `.WithDocumentDBVersion(version)` | Pin a curated DocumentDB version (default: latest known to this build) |
+| `.WithDocumentDBVersion(version)` | Pin a curated DocumentDB version. This build defaults to `1.3.0` (`pg17-1.3.0`). |
 | `.WithPostgresVersion(pgVersion)` | Choose PG15/16/17/18 backend variant (default: Pg17) |
 | `.WithPostgresEndpoint(port?)` | Also expose the PostgreSQL backend port (9712) and enable `PostgresConnectionStringExpression` |
 | `.WithoutUsageTelemetry()` | Turn off the DocumentDB `1.0.0`+ image's usage telemetry, which is on by default ([details](docs/configuration.md#withoutusagetelemetry)) |
+
+**Upgrading a persisted volume to DocumentDB `1.3.0`?** Keep the PostgreSQL major that
+created it. The image reapplies the configured password to the managed user on each boot
+and skips initialization scripts on volumes that already hold collections.
+See [moving persisted data](docs/configuration.md#moving-persisted-data-to-a-newer-image)
+and [passwords on restart](docs/configuration.md#withdatavolume).
 
 See the [Configuration Reference](docs/configuration.md) for details, code examples, and default values.
 

@@ -129,7 +129,7 @@ public class Program
     /// <summary>WithPostgresEndpoint on an image older than the 0.112.0 floor.</summary>
     public const string PostgresEndpointFloorScenario = "postgres-endpoint-floor";
 
-    /// <summary>A username rejected by the v0.116 reserved-prefix validation.</summary>
+    /// <summary>Exercise reserved username checks during startup.</summary>
     public const string ReservedUserNameScenario = "reserved-username";
 
     /// <summary>
@@ -177,12 +177,9 @@ public class Program
             return;
         }
 
-        // The persistence scenarios must pin their credentials. The container hashes the
-        // password into the PostgreSQL role on first initialisation, so it lives in the persisted
-        // data directory; a second run with a freshly generated password cannot authenticate
-        // against it and fails with an opaque "saslContinue failed: Invalid key". A real AppHost
-        // normally avoids this because the generated parameter is persisted to user secrets, but
-        // nothing about persistence should depend on that, so these scenarios are explicit.
+        // Keep the login stable across restarts and upgrades. Through 1.2.0 an existing user
+        // keeps its password. From 1.3.0 the image reapplies the supplied password on each
+        // start when it manages the user.
         var pinnedCredentials = scenario is
             DataVolumeScenario or
             DataBindMountScenario or

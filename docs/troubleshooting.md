@@ -20,7 +20,7 @@ docker info
 **Symptom:** Timeout or network error pulling `ghcr.io/documentdb/documentdb/documentdb-local`.
 
 **Solution:**
-1. Verify network connectivity: `docker pull ghcr.io/documentdb/documentdb/documentdb-local:pg17-1.2.0`
+1. Verify network connectivity: `docker pull ghcr.io/documentdb/documentdb/documentdb-local:pg17-1.3.0`
 2. Check if you need to authenticate to GitHub Container Registry (public images should not require auth)
 3. If behind a corporate proxy, configure Docker's proxy settings
 4. The official image is pulled on every start, so a start needs the registry even when the image is cached. To start from the cached image, add `.WithImagePullPolicy(ImagePullPolicy.Missing)`
@@ -42,8 +42,23 @@ docker logs <container-id>
 Common causes:
 - Port already in use (see [Port conflicts](#port-conflicts) below)
 - Insufficient Docker resources (memory, disk)
-- Corrupted data volume (remove the volume and restart)
+- A [PostgreSQL major mismatch](#the-volume-belongs-to-another-postgresql-major) or a [data path the image rejects](#data_path-is-rejected-at-start)
 - A username beginning with a prefix DocumentDB `0.116.0` and later reserve (`documentdb`, `citus`, `pg`, or `internal_role`)
+- A [built-in role name used as a username](#the-image-refuses-to-create-the-user) on `1.2.0` or later
+
+### The image refuses to create the user
+
+From `1.3.0` the image checks the username before starting PostgreSQL. Avoid `public`,
+`none` and built-in role names such as `root`, `read`, `readWrite`, `dbOwner`, `clusterAdmin`,
+`backup`, `restore` and `userAdmin`. On `1.2.0` the server reports `Username is reserved, use a different username.`
+during user creation. Choose another name, such as the default `admin`. If a
+`1.0.0` volume already has a user named `root`, pass its current credentials to `AddDocumentDB`
+and call `WithoutUserCreation()`. The gateway's reserved prefixes still apply.
+
+If Aspire reports a password-file conflict or the image logs
+`set either PASSWORD (--password) or PASSWORD_FILE (--password-file), not both`, remove
+`PASSWORD_FILE` and `--password-file` from the AppHost. `AddDocumentDB` always supplies
+`PASSWORD`. Pass the password as a secret Aspire parameter.
 
 ### The container image changed after it was sealed
 
@@ -107,7 +122,7 @@ manifest is written from the model as usual.
 **Symptom:** `UseTls(false)` is set, but the client or health check cannot connect to the container.
 
 **Causes and solutions:**
-1. **Container image is older than `0.114.0`.** Images up to and including `0.113.0` always enforced TLS on the gateway and rejected plain connections, regardless of the `TLS_MODE` setting. Use the default (`1.2.0`) image tag, another `0.114.0` or newer image, or keep TLS enabled in the connection string.
+1. **Container image is older than `0.114.0`.** Images up to and including `0.113.0` always enforced TLS on the gateway and rejected plain connections, regardless of the `TLS_MODE` setting. Use the default (`1.3.0`) image tag, another `0.114.0` or newer image, or keep TLS enabled in the connection string.
 2. **`TLS_MODE` is set to `requireTLS`.** This makes the container reject plain connections by design, which contradicts `UseTls(false)`. Remove the environment variable to fall back to the default `allowTLS` (accepts both plain and TLS connections), or re-enable TLS with `UseTls(true)`.
 
    ```csharp
@@ -117,7 +132,10 @@ manifest is written from the model as usual.
    ```
 
    `TLS_MODE=disabled` is not a plain-only mode; the gateway treats it exactly like `allowTLS` and the entrypoint logs a warning.
-3. **`TLS_MODE` is misspelled.** The value is case-sensitive (`allowTLS`, `requireTLS`, `disabled`). The entrypoint rejects anything else and exits, so the container never starts — check the container logs for the rejected value. From `1.2.0` an empty `TLS_MODE` and a comma-separated list such as `allowTLS,requireTLS` are rejected too.
+3. **`TLS_MODE` is misspelled.** Check the AppHost for the exact spelling of `allowTLS`,
+   `requireTLS` or `disabled`. From `1.2.0` the image also rejects an empty value and a
+   comma-separated list such as `allowTLS,requireTLS`. From `1.3.0` the entrypoint lists
+   allowed values in the error and omits the rejected value.
 
 ### Connection refused / timeout
 
@@ -139,20 +157,52 @@ manifest is written from the model as usual.
 
 **Symptom:** `MongoAuthenticationException: Unable to authenticate`.
 
+The `1.3.0` gateway reports `Authentication failed: either the user name doesn't exist, the password is invalid or the password expired.`
+Check the user's expiry if you set `customData.validUntil`. For error handling, use the
+authentication exception or error code because the message varies by version.
+
 **Causes and solutions:**
-1. **Wrong credentials.** The extension generates a random password on each run (unless you provide fixed parameters). Always use the Aspire-injected connection string rather than hardcoding credentials. If you persist data with `WithDataVolume()`/`WithDataBindMount()`, a generated password also stops matching the role stored in the volume — see [Authentication fails on the second run after adding a data volume](#authentication-fails-on-the-second-run-after-adding-a-data-volume).
+1. **Wrong credentials.** Use the current Aspire-injected connection string. For an existing volume, check [which password survives a restart](#authentication-fails-on-the-second-run-after-adding-a-data-volume).
 2. **Auth mechanism mismatch.** DocumentDB uses `SCRAM-SHA-256`. The connection string includes `authMechanism=SCRAM-SHA-256` automatically. If you construct your own connection string, include this parameter.
 3. **Auth database.** Credentials are created in the `admin` database. The connection string includes `authSource=admin` automatically.
 
+### A write fails with `BadValue` or `FailedToParse`
+
+From `1.3.0` the gateway validates `writeConcern`. Check the connection string for `w=2`
+and the driver's write concern settings. A single node cannot satisfy `w` from `2` through
+`50`. These values and unknown string tags such as `"dc1"` return `BadValue` (2). Use `w=1`
+or `w=majority` for acknowledged writes. Majority writes with `j: true` work.
+
+The gateway also accepts `w: 0` and well-formed tag sets. A numeric `w` outside `0–50`,
+`NaN`, or a `wtimeout` above `2147483647` milliseconds returns `FailedToParse` (9).
+An unknown field inside `writeConcern` returns `UnknownBsonField` (40415).
+
+### A write or index build fails with `cannot index parallel arrays`
+
+From `1.3.0` new compound indexes that track per-path metadata reject a document with
+independent arrays on multiple indexed paths. Check the affected documents and use separate
+indexes or change the schema so only one indexed path contains an array.
+
 ## OpenTelemetry metrics
+
+### Export starts after an image upgrade
+
+From `1.3.0` the stock configuration honors `OTEL_METRICS_ENABLED` and `OTEL_TRACES_ENABLED`.
+Check the container environment and any `WithTelemetry()` or `--enable-telemetry true` setting.
+An Aspire-supplied `OTEL_EXPORTER_OTLP_ENDPOINT` can route an enabled signal but cannot turn it on.
+Use `WithOpenTelemetryMetrics(enabled: false)` to disable metrics and set `OTEL_TRACES_ENABLED=false`
+to disable tracing with the stock configuration. Explicit settings in a custom
+`SetupConfiguration.json` take precedence over environment variables unless the
+[metrics wrapper](configuration.md#gateway-configuration-compatibility-from-01160) removes them.
 
 ### The container command looks wrapped in `/bin/bash -c ...`
 
 Expected on DocumentDB `0.116.0` and later whenever `WithOpenTelemetryMetrics(...)` is called,
-including with `enabled: false`. Those images resolve telemetry as *JSON > environment > default*
-and ship a `SetupConfiguration.json` that pins metrics off, so the integration wraps the entrypoint
-to remove the keys your settings have to win over before the image's own entrypoint runs. The
-wrapper is carried in the container `entrypoint`/`args`, so it survives `aspire publish` and `azd`.
+including with `enabled: false`. Those images resolve telemetry as *JSON > environment > default*.
+Through `1.2.0`, the shipped `SetupConfiguration.json` pins metrics off. From `1.3.0` it leaves
+metrics and tracing to the environment, but still sets the service name. The wrapper removes
+conflicting settings, including those in a custom configuration, before the image's entrypoint
+runs. The container `entrypoint`/`args` carry the wrapper through `aspire publish` and `azd`.
 See [WithOpenTelemetryMetrics](configuration.md#withopentelemetrymetrics).
 
 ### `WithOpenTelemetryMetrics()` throws about a digest
@@ -242,13 +292,14 @@ entrypoint.
 
 ### No metrics arrive at the collector
 
-1. Confirm the collector is reachable from *inside* the container network and that you passed an
-   explicit `endpoint:`. The gateway default (`http://localhost:4317`) resolves to the DocumentDB
-   container itself.
+1. Enable metrics with `WithOpenTelemetryMetrics()`. Check the first configured endpoint in
+   `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT`. It must accept
+   OTLP/gRPC from inside the container. The fallback `http://localhost:4317` resolves to the
+   DocumentDB container itself.
 2. Check the gateway startup line in the container logs. It prints the configuration file it read.
-   A working setup has no metrics section there, meaning the JSON no longer pins anything about
-   metrics and the environment decides: `metrics: None` inside `telemetry_options` on `0.116.0`,
-   and no `"Metrics"` key inside `telemetry_provider_options` from `0.117.0`.
+   With the wrapper, expect `metrics: None` inside `telemetry_options` on `0.116.0`, and no
+   `"Metrics"` key inside `telemetry_provider_options` from `0.117.0`. From `1.3.0` the stock file
+   already omits that key. Check for `gateway.starts` at the collector to verify export.
 3. `aspire-documentdb -- ...` on the first lines of the container log means the wrapper could not
    read the gateway configuration or could not find `jq`. The wrapper only ever applies to the
    official `documentdb/documentdb-local` image path, so this means a mirror or re-tag reuses that
@@ -304,7 +355,8 @@ builder.AddProject<Projects.MyService>("myservice")
 
 **Cause:** By default, DocumentDB stores data inside the container filesystem. This storage is ephemeral.
 
-**Solution:** Use `WithDataVolume()` to persist data in a Docker named volume, and pin the credentials at the same time (see the next entry for why):
+**Solution:** Use `WithDataVolume()` to persist data in a Docker named volume. Supply explicit
+credentials for a stable login across container replacements.
 
 ```csharp
 var userName = builder.AddParameter("documentdb-user");
@@ -344,26 +396,33 @@ Docker Desktop on Windows and on Linux is expected to be affected in the same wa
 
 ### Authentication fails on the second run after adding a data volume
 
-**Symptom:** The first run works. Every later run fails with `MongoAuthenticationException: Unable to authenticate using sasl protocol mechanism SCRAM-SHA-256` and an inner `Command saslContinue failed: Invalid key`. Removing the volume "fixes" it — and loses the data.
+**From `1.3.0`** the image reapplies the password supplied by Aspire to the managed user on
+each boot. A password changed from a client stops working after restart. The gateway reports
+`Authentication failed: either the user name doesn't exist, the password is invalid or the password expired.`
+Update the AppHost's secret parameter and recreate the container to make the change persist.
+If you manage the user yourself, use `WithoutUserCreation()` and provide the credentials
+already on the volume.
 
-**Cause:** The container hashes the configured password into a PostgreSQL role the first time it initialises a data directory, and that role is stored in the volume. `AddDocumentDB` generates a random password when you do not supply one, so the next run presents a password that no longer matches the persisted role. The data is intact; the credentials no longer open it.
+**Through `1.2.0`**, including `1.0.0`, an existing user keeps the password stored on the
+volume. A changed parameter or a newly generated password can cause `saslContinue failed:
+Invalid key`. Supply the original password using [explicit credentials](#data-lost-after-container-restart).
+To rotate it, change the stored password with an authenticated client and update the parameter.
 
-**Solutions:**
-1. **Supply explicit credential parameters** (the fix — see [Data lost after container restart](#data-lost-after-container-restart) above). Persisted data needs a password whose lifetime you control.
-2. **Already stuck with a volume you want to keep?** Change the role's password through the PostgreSQL backend instead of discarding the volume: enable [`WithPostgresEndpoint()`](configuration.md#withpostgresendpoint), connect with the credentials the volume was created with, and `ALTER ROLE ... PASSWORD ...`.
-3. **Do not need the data?** `docker volume rm <name>` and start again with pinned credentials.
+### The volume belongs to another PostgreSQL major
+
+From `1.3.0` a message such as `/data holds a PostgreSQL 16 cluster, but this image runs
+PostgreSQL 17` stops startup. Restore `WithPostgresVersion(DocumentDBPostgresVersion.Pg16)`
+in this example. Changing `WithDocumentDBVersion` alone defaults to PG17. To switch majors,
+dump the data using the old major and restore into a new volume on the new major. The image
+can reinitialize a different-major template only when it verifies the template is untouched.
 
 ### Corrupted data volume
 
-**Symptom:** Container fails to start with errors about `PG_VERSION` or data directory corruption.
-
-**Solution:** Remove the existing volume and let DocumentDB recreate it:
-
-```bash
-# Find and remove the volume
-docker volume ls | grep documentdb
-docker volume rm <volume-name>
-```
+A `PG_VERSION` error alone does not establish corruption. Check for a
+[different PostgreSQL major](#the-volume-belongs-to-another-postgresql-major) or a mount
+pointing at the wrong directory. Preserve the original volume. If the data is damaged,
+restore a backup into a fresh volume. For disposable data, select a new volume name with
+`WithDataVolume(name: "documentdb-fresh")`.
 
 ### "Another DocumentDB container is already using the data directory"
 
@@ -393,17 +452,24 @@ for the one-time override.
 
 ### "Updating the DocumentDB extensions on this data volume"
 
-From `1.2.0` the image logs this when it starts on a data directory from an older release, and
-updates the extensions before the gateway starts. The update is one way: `1.0.0` and older images
-still start on the directory afterwards, but some commands fail. To stay on `1.0.0`, pin `DocumentDBVersion.V1_0_0`, or copy
-the volume before the first `1.2.0` start. See
+From `1.2.0` the image logs this when it starts on a data directory from an older release and
+updates the extensions before the gateway starts. The update is one way. Before the first
+`1.3.0` start, copy the volume or pin its current version with `DocumentDBVersion.V1_2_0` or
+`DocumentDBVersion.V1_0_0`. See
 [Moving persisted data to a newer image](configuration.md#moving-persisted-data-to-a-newer-image).
 
 If it cannot read the extension versions, the container exits with `Error: could not read the
 DocumentDB extension versions on this data volume`. If the update itself fails, it exits with `Error: updating the DocumentDB extensions failed and
 was rolled back; the data volume is unchanged.` The reason is in `pglog.log` in the data directory.
 Nothing was changed. If the log says an extension `has no update path` from the volume's version,
-upstream cannot move this volume to `1.2.0`: pin `DocumentDBVersion.V1_0_0` to keep serving it.
+upstream cannot move this volume to the selected version. Pin the version that last served it.
+
+### PostgreSQL reports `invalid configuration parameter name` after an upgrade
+
+From `1.3.0` PostgreSQL reserves the `documentdb` prefix. Remove retired settings such as
+`documentdb.enableDistinctIndexPushdown` from startup SQL and `postgresql.conf`. A `SET`
+for a retired name fails, and PostgreSQL warns about stale configuration entries.
+Check `pg_settings` on the target version before reusing custom settings.
 
 ### Read-only data volume or bind mount is rejected
 
@@ -414,6 +480,10 @@ upstream cannot move this volume to `1.2.0`: pin `DocumentDBVersion.V1_0_0` to k
 **Solution:** Mount the data directory writable. Read-only mounts are correct for *input* only — `WithInitData(...)` mounts seed scripts read-only at `/init_doc_db.d`, and `WithTlsCertificate(...)` mounts the certificate and key read-only.
 
 ### `DATA_PATH` is rejected at start
+
+From `1.3.0` the image itself also rejects spaces, tabs, newlines, backslashes, `*`, `?` and
+`[` in the container data path. Check `targetPath` and `DATA_PATH` for trailing whitespace.
+Use an absolute path such as `/data` inside the container. The host bind source is separate.
 
 **Symptom:** starting the resource throws an `InvalidOperationException` saying the resource `sets DATA_PATH to '...'`, which resolves to the container root, reaches above it, or is not absolute.
 
@@ -433,7 +503,9 @@ upstream cannot move this volume to `1.2.0`: pin `DocumentDBVersion.V1_0_0` to k
 
 **Symptom:** starting the resource throws an `InvalidOperationException` saying it `passes the command-line argument '--data-path'`.
 
-**Cause:** the container entrypoint accepts `--data-path` and documents it as "Overrides DATA_PATH environment variable" — it runs `export DATA_PATH=$1` while parsing arguments. That is a second channel for the same setting, and one the model does not see: the data directory would move to a path the environment never names, past the read-only, duplicate-mount and shared-data-directory checks, and past the mount that was supposed to back it. `-d` is reserved with it (today's entrypoint answers `Unknown option -d` and exits 1).
+**Cause:** the entrypoint's `--data-path` would override `DATA_PATH` after Aspire checks the
+mounts. The integration reserves both `--data-path` and `-d` to keep the checks and the
+container on the same directory.
 
 **Solution:** set the data directory through storage: `WithDataVolume()`, `WithDataBindMount(...)`, or `WithEnvironment("DATA_PATH", ...)`. Remove the argument.
 
@@ -443,7 +515,10 @@ upstream cannot move this volume to `1.2.0`: pin `DocumentDBVersion.V1_0_0` to k
 
 **Cause:** the token is a parameter or a `ReferenceExpression`, so its value does not exist yet. It could resolve to `--data-path`, which would move the data directory past every storage check, and the only way to rule that out would be to resolve the token a second time — duplicating the evaluation Aspire is about to make, and risking a secret ending up somewhere it does not belong.
 
-**Solution:** write option names as literal strings. A deferred value is fine as an option's *operand* — `WithArgs("--log-level", level)` or `WithArgs("--password", password)` — because the entrypoint reads that position as a value, never as an option name. Note that an option taking no value (`--skip-init-data`, `--disable-extended-rum`) and an option that already carries its value (`--log-level=debug`) do not shelter the token after them.
+**Solution:** write option names as literal strings and put each value in a separate argument,
+for example `WithArgs("--log-level", level)`. From `1.3.0` the image rejects `--log-level=debug`
+and a recognized flag in place of a value. It omits the offending argument in unknown-option
+errors. Check the argument order in the AppHost.
 
 ### `DATA_PATH` from a parameter is rejected when publishing
 
@@ -532,6 +607,10 @@ Use -c flag to force cleanup and re-initialization, or specify a different direc
 
 then exits with `Error: start_oss_server.sh failed (status 1)` from `1.0.0`, or never becomes healthy and exits `1` about a minute later with `PostgreSQL failed to start within 60 seconds` on older images.
 
+From `1.3.0` the image also reports `/data is not empty but holds no PostgreSQL data directory
+(no PG_VERSION)`. Ignore the earlier `-c` advice and choose an empty directory or an existing
+DocumentDB volume of the same PostgreSQL major.
+
 **Cause:** The data directory is not empty but does not hold a PostgreSQL cluster (no `PG_VERSION` file). The container refuses to initialise over unrecognised contents rather than deleting them, and PostgreSQL never starts — so before `1.0.0` the only failure you see is the generic 60-second timeout banner. One stray file is enough. Common culprits are a `.gitkeep` committed so the empty directory survives in source control, a `.DS_Store` written by macOS Finder, or leftovers from an unrelated tool.
 
 **Solutions:**
@@ -543,9 +622,18 @@ then exits with `Error: start_oss_server.sh failed (status 1)` from `1.0.0`, or 
 
 **Symptom:** A custom initialization script mounted with `WithInitData(...)` failed or was corrected, but later runs log `Custom data already initialized ...; skipping` or `a previous custom data initialization was attempted but its success was not recorded` and the data never appears.
 
+From `1.3.0` the image also skips scripts on a volume that already holds collections, even
+when you add `WithInitData` for the first time. It logs `this data volume already holds collections`
+and records the skip in `custom_data_succeeded`. On `1.2.0` existing collections alone did
+not prevent the first run. Use a migration for an existing database.
+
 **Cause:** From `0.116.0`, DocumentDB makes initialization one-shot per data directory. Markers under `<data-path>/.documentdb-local/` (`custom_data_attempted`, `custom_data_succeeded`, `sample_data_initialized`) live inside the persisted data, so they survive restarts, `docker compose down && up`, host reboots, and volume backups. The attempt marker is written *before* the first user script runs, so a non-idempotent script that failed part way is never retried — re-running it against half-seeded data caused restart loops.
 
-**Solution:** Fix the scripts, then start against a **fresh** data directory — a new volume name, or `docker volume rm <name>` / an emptied bind-mount directory. Editing script contents alone never re-triggers initialization. Writing idempotent scripts avoids the problem in the first place.
+**Solution:** Fix the scripts and mount a fresh volume to retry. On `1.3.0` a previous partial
+failure keeps `documentdb-healthcheck` unhealthy while scripts are present, even when Aspire's
+`ping` succeeds. To keep the volume, inspect and repair the partial data and remove
+`WithInitData`. Restarting after an interrupted extension installation can complete that
+installation, but it does not retry partially applied scripts.
 
 > [!NOTE]
 > On `0.114.0` and earlier the opposite is true: there are no markers, and the requested initialization runs on **every** container start. Against a persisted data directory the same scripts are replayed over data they already seeded, so duplicated documents — not missing ones — are the symptom to expect there. Idempotent scripts (and `WithoutSampleData()` for the built-in import) are the fix.

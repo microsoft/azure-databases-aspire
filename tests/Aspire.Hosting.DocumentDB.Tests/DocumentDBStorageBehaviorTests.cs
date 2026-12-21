@@ -194,11 +194,13 @@ public class DocumentDBStorageBehaviorTests
 
     /// <summary>
     /// From 0.116.0 custom initialization is one-shot per data directory. A seed that fails part
-    /// way fails the first container; the next one on the same directory neither retries it nor
-    /// refuses to serve — it warns and keeps what the failed attempt applied.
+    /// way stops the first container. The next one can serve the partial data. From 1.3.0
+    /// the image health probe also reports the failed attempt while scripts remain mounted.
     /// </summary>
     [Theory]
     [MemberData(nameof(InterlockedVersions))]
+    [InlineData(DocumentDBVersions.V1_0_0)]
+    [InlineData(DocumentDBVersions.V1_2_0)]
     public async Task ACustomSeedThatFailsPartWayIsNotRetriedOnTheSameDataDirectory(string version)
     {
         RequireDocker();
@@ -249,6 +251,22 @@ public class DocumentDBStorageBehaviorTests
                 logs,
                 StringComparison.Ordinal);
             Assert.DoesNotContain("Initializing database with custom data", logs, StringComparison.Ordinal);
+
+            // Run the image probe directly. Its Docker start period can last ten minutes.
+            var imageVersion = Version.Parse(version);
+            if (imageVersion >= new Version(1, 0, 0))
+            {
+                var (exitCode, output) = await RunDockerAsync("exec", secondContainer, "documentdb-healthcheck");
+                if (imageVersion >= new Version(1, 3, 0))
+                {
+                    Assert.Equal(1, exitCode);
+                    Assert.Contains("the init scripts failed on an earlier boot", output, StringComparison.Ordinal);
+                }
+                else
+                {
+                    Assert.True(exitCode == 0, output);
+                }
+            }
 
             // What the failed attempt applied is kept, and was not applied a second time.
             var database = await ConnectAsync(await GetGatewayConnectionStringAsync(secondContainer), "seeded", cts.Token);
@@ -716,9 +734,9 @@ public class DocumentDBStorageBehaviorTests
     public class NonEmptyDataDirectory
     {
         /// <summary>
-        /// A data directory that holds anything other than a PostgreSQL cluster is refused, not
-        /// cleaned: the container leaves the contents alone, never starts PostgreSQL, and exits behind
-        /// the same misleading 60-second banner. One stray dot-file — a <c>.gitkeep</c> committed to
+        /// The image refuses a non-empty directory without a PostgreSQL cluster and leaves its
+        /// contents intact. From 1.3.0 it also explains why the directory cannot be used.
+        /// One stray dot-file — a <c>.gitkeep</c> committed to
         /// keep the directory in source control, or a <c>.DS_Store</c> the host wrote — is enough.
         /// </summary>
         [Theory]
@@ -750,6 +768,10 @@ public class DocumentDBStorageBehaviorTests
                     "Directory /data exists but doesn't appear to contain a valid PostgreSQL data directory",
                     logs,
                     StringComparison.Ordinal);
+                if (Version.Parse(version) >= new Version(1, 3, 0))
+                {
+                    Assert.Contains("/data is not empty but holds no PostgreSQL data directory (no PG_VERSION)", logs, StringComparison.Ordinal);
+                }
 
                 Assert.Equal(1, await WaitForContainerExitCodeAsync(containerName));
                 AssertFailedFastWhereExpected(version, started);

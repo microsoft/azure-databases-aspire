@@ -154,6 +154,13 @@ public class DocumentDBServerResource(string name) : ContainerResource(name), IR
     /// <see href="https://github.com/microsoft/azure-databases-aspire/blob/main/docs/configuration.md#credential-encoding">Credential
     /// encoding</see> for publisher-specific behavior, including the <c>azd</c> limitation for
     /// credentials containing spaces.
+    /// <para>
+    /// From <c>1.3.0</c> the gateway validates <c>writeConcern</c>. If you add <c>w=2</c>
+    /// through <c>w=50</c> or an unknown tag to the URI, writes fail with <c>BadValue</c>
+    /// (code 2). Use <c>w=1</c> or <c>w=majority</c> for acknowledged writes on this single
+    /// node. An unknown field in a write concern document returns <c>UnknownBsonField</c>
+    /// (code 40415).
+    /// </para>
     /// </remarks>
     public ReferenceExpression ConnectionStringExpression => BuildConnectionString();
 
